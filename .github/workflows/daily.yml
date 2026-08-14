@@ -33,7 +33,7 @@ jobs:
       - name: 运行选股（生成报告供推送，结果不提交到仓库）
         env:
           TOPN: '50'            # 输出 Top 50
-          DEEP_TOP: '50'        # 对综合分前 50 名做深度校验
+          DEEP_TOP: '100'       # 深检池宽度 = 2×TOPN：让精调加成参与选择而非只重排
           MIN_AMOUNT: '50000000' # 成交额下限 5000 万
           # —— 可选：AI 解读。AI_API_KEY 请放在 仓库 Settings→Secrets→Actions，
           #    名称为 AI_API_KEY；留空则跳过 AI 步骤（不报错）。
@@ -68,7 +68,17 @@ jobs:
             echo "今天没有变化，跳过提交"; exit 0
           fi
           git commit -m "每日选股网页报告 $(date -u +%F)"
-          git push
+          # NAS 拉取任务可能同时段推 data/dailydb，push 被拒时先合并远端再重推（最多 3 轮）。
+          # -X theirs：冲突文件（前一天的 docs/）保留本次刚生成的版本。
+          for i in 1 2 3; do
+            if git push; then
+              echo "推送成功"; exit 0
+            fi
+            echo "第 $i 次推送失败，先同步远端再重试..."
+            git pull --rebase -X theirs --autostash >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
+            sleep 15
+          done
+          exit 1
 
       # 仅当选股成功才推送到飞书（休市/无数据时 run 退出，本步不执行）
       - name: 推送到飞书（可选）

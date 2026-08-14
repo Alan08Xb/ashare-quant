@@ -24,7 +24,7 @@ import requests
 from .config import Config
 
 # ---- 选股结果表 ----
-# 排名 | 代码 | 名称 | 行业 | 现价 | 今涨跌 | 60日涨幅 | ROE% | 净利同比 | 毛利率 | PE | PB | 流通市值 | 换手 | 综合分
+# 排名 | 代码 | 名称 | 行业 | 现价 | 今涨跌 | 60日涨幅 | ROE% | 净利同比 | 毛利率 | PE | PB | 流通市值 | 换手 | 精调分 | 因子分
 _SEL_COLUMNS = [
     {"name": "rank", "display_name": "排名", "width": "auto", "data_type": "text"},
     {"name": "code", "display_name": "代码", "width": "auto", "data_type": "text"},
@@ -40,10 +40,13 @@ _SEL_COLUMNS = [
     {"name": "pb", "display_name": "PB", "width": "auto", "data_type": "text"},
     {"name": "floatcap", "display_name": "流通市值", "width": "auto", "data_type": "text"},
     {"name": "turnover", "display_name": "换手", "width": "auto", "data_type": "text"},
-    {"name": "score", "display_name": "综合分", "width": "auto", "data_type": "text"},
+    # 行序按 score_adj（精调分）排，纯因子分 score 同时展示，避免“排名1 综合分比排名3 还低”的观感矛盾
+    {"name": "score_adj", "display_name": "精调分", "width": "auto", "data_type": "text"},
+    {"name": "score", "display_name": "因子分", "width": "auto", "data_type": "text"},
 ]
 _SEL_KEYS = ["rank", "code", "name", "industry", "price", "pct", "ret_60", "roe",
-             "np_yoy", "gross_margin", "pe", "pb", "floatcap", "turnover", "score"]
+             "np_yoy", "gross_margin", "pe", "pb", "floatcap", "turnover",
+             "score_adj", "score"]
 
 # ---- 深度校验表 ----
 # 代码 | 名称 | 建议买入 | 止损参考 | 20日线 | 30日主力成本 | 筹码调整 | 规则建议 | 信号徽章
@@ -102,8 +105,8 @@ def _fmt_sel(t: dict, key: str) -> str:
     if key == "floatcap":
         fc = t.get("floatcap")
         return _num((fc / 1e8) if fc else None, "{:.0f}亿")
-    if key in ("pe", "score"):
-        return _num(t.get(key), "{:.2f}" if key == "score" else "{:.1f}")
+    if key in ("pe", "score", "score_adj"):
+        return _num(t.get(key), "{:.2f}" if key in ("score", "score_adj") else "{:.1f}")
     return str(t.get(key, "") or "")
 
 

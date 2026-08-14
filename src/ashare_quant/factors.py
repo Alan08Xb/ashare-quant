@@ -82,7 +82,14 @@ def _raw_momentum(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
 
 
 def _raw_lowvol(df: pd.DataFrame, vol_map: dict | None = None) -> pd.Series:
-    """低波动：优先用历史真实波动率（年化），缺失时回退到当日振幅代理。"""
+    """低波动：优先用历史真实波动率（年化）。
+
+    行为约定（与 config.vol_kline_deadline 注释一致）：
+    - vol_map 非空且有值：覆盖的用波动率 z-score，未覆盖的归 0（中性）。
+      不引入单日振幅噪声——振幅代理噪声大，部分覆盖时中性比噪声更稳。
+    - vol_map 为空/None：回退到当日振幅代理（此时所有股票同等缺历史，用振幅
+      保持因子还有区分度）。
+    """
     if vol_map:
         vols = df["code"].astype(str).map(
             lambda c: (vol_map.get(c) if c in (vol_map or {}) else None))
