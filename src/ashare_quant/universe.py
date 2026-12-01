@@ -34,10 +34,13 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         mask = ~d["name"].astype(str).str.contains("ST|退", na=False, case=False)
         d = d[mask]
 
-    # 3) 排除次新（上市不足 N 天）
+    # 3) 排除次新（上市不足 N 天）。IPO 日期是 YYYYMMDD 日历串，必须换算成真实自然日差，
+    #    不能拿两个日期整数字面值相减——跨月/跨年会虚增（如 20261201-20261128=73 天），
+    #    导致次新过滤几乎全年失效。用 pd.to_datetime 解析后取 .days。
     ipo = pd.to_numeric(d["ipo_date"], errors="coerce")
-    today = int(dt.date.today().strftime("%Y%m%d"))
-    days_listed = (today - ipo)
+    today = dt.date.today()
+    listed = pd.to_datetime(ipo.astype("Int64").astype(str), format="%Y%m%d", errors="coerce")
+    days_listed = (pd.Timestamp(today) - listed).dt.days
     d["days_listed"] = days_listed
     d = d[(days_listed.isna()) | (days_listed >= cfg.min_listing_days)]
 
