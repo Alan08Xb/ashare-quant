@@ -41,6 +41,17 @@ def _retryable(exc: BaseException) -> bool:
     return True
 
 
+def _mark_failed_unless_success(cfg, day, source="eastmoney") -> None:
+    """拉取失败时把当日标记 failed，但若当日已有 success 快照则保留，不降级。
+    防止定时任务成功落库后，一次手动补跑在坏网络窗口失败反而把好数据降级。"""
+    m = dailydb.load_manifest(cfg, day)
+    if m and m.get("status") == "success":
+        print(f"[pull] 今日已有 success 快照，保留 {day} 不降级为 failed",
+              file=sys.stderr)
+        return
+    dailydb.mark_status(cfg, day, "failed", source, {}, "")
+
+
 def _eastmoney_snapshot(cfg: Config) -> pd.DataFrame:
     """东财全市场快照，带 429/5xx 重试（interval×times 兜底）。失败抛最后异常。"""
     import time
@@ -81,7 +92,7 @@ def pull(cfg: Config | None = None) -> int:
         print(f"[pull] !! 东财快照 {cfg.pull_retry_times} 次重试后仍失败"
               f"（{type(e).__name__}: {e}）。今日数据仓库标记 failed，"
               f"分析任务将降级新浪+baostock。", file=sys.stderr)
-        dailydb.mark_status(cfg, day, "failed", "eastmoney", {}, "")
+        _mark_failed_unless_success(cfg, day)
         return 2
 
     # 2) 静态基本面库：东财通时全市场落盘慢变列（行业/ROE/毛利/净利/上市日）
@@ -96,7 +107,7 @@ def pull(cfg: Config | None = None) -> int:
     if prices.notna().sum() == 0:
         print(f"[pull] !! 快照 {len(snap)} 只实时价全空（现在可能在北京时间 10:00 开盘前或已休市）。"
               f"标记 failed，分析侧降级。", file=sys.stderr)
-        dailydb.mark_status(cfg, day, "failed", "eastmoney", {}, "")
+        _mark_failed_unless_success(cfg, day)
         return 2
 
     # 4) 清洗 + 波动率
@@ -104,7 +115,7 @@ def pull(cfg: Config | None = None) -> int:
     print(f"[pull] 清洗：{industry_stats(uni)}")
     if uni.empty:
         print("[pull] !! 清洗后 0 只，标记 failed（分析侧降级）。", file=sys.stderr)
-        dailydb.mark_status(cfg, day, "failed", "eastmoney", {}, "")
+        _mark_failed_unless_success(cfg, day)
         return 2
     beg = (dt.date.today() - dt.timedelta(days=200)).strftime("%Y%m%d")
     end = dt.date.today().strftime("%Y%m%d")
