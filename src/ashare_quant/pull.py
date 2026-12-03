@@ -55,10 +55,14 @@ def _eastmoney_snapshot(cfg: Config) -> pd.DataFrame:
                 raise                     # 永久错误（参数/字段错等）：立即失败，不重试
             if attempt >= cfg.pull_retry_times:
                 raise
-            # 429/5xx 处理：停止，等 interval 秒重试（不要连续打东财）
+            # 429/5xx（东财主动限流）：等 interval 秒，别连续打；
+            # 无 HTTP 响应的连接重置是本地网络的瞬时抖动，换镜像快试即可，
+            # 没必要干等 5 分钟（那样 5 次重试全落在同一个坏窗口里）。
+            has_resp = getattr(e, "response", None) is not None
+            wait = cfg.pull_retry_interval if has_resp else min(cfg.pull_retry_interval, 45)
             print(f"      !! 东财快照第 {attempt+1} 次失败（{type(e).__name__}: {e}），"
-                  f"等 {cfg.pull_retry_interval}s 重试…", file=sys.stderr)
-            time.sleep(cfg.pull_retry_interval)
+                  f"等 {wait}s 重试…", file=sys.stderr)
+            time.sleep(wait)
     raise RuntimeError("unreachable")
 
 

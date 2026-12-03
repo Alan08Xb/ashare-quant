@@ -15,6 +15,11 @@ import requests
 CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 # 镜像（延迟行情）：主站突发 502 时的回退，盘后收市价一致
 CLIST_URL_ALT = "https://push2delay.eastmoney.com/api/qt/clist/get"
+# 东财 clist 有一组编号镜像（1.push2 / 22.push2 / 48.push2 …），对同一请求的
+# 连接重置是**按主机名分别发生**的：实测某台 8 次全断时另一台能 4/8 成功。
+# 因此翻页抓取时轮流换主机，不要死磕单一域名。
+CLIST_HOST_IDS = (1, 7, 13, 22, 29, 48, 64, 82, 99)
+CLIST_MIRRORS = [f"https://{n}.push2.eastmoney.com/api/qt/clist/get" for n in CLIST_HOST_IDS]
 # 新浪全市场行情备用源：东财常屏蔽 GitHub Actions 机房 IP，此时换新浪（不挑机房 IP）
 SINA_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
             "Market_Center.getHQNodeData")
@@ -46,7 +51,7 @@ FIELD_MAP = {
     "f26": "ipo_date",      # 上市日期 YYYYMMDD
     "f37": "roe",           # 净资产收益率(加权) %
     "f40": "revenue",       # 营业收入(元)
-    "f45": "net_profit",    # 净利润(TTM,元)——价值因子盈利收益率用此口径，已确认东财返回 TTM
+    "f45": "net_profit",    # 净利润(元)
     "f46": "np_yoy",        # 净利润同比 %
     "f49": "gross_margin",  # 销售毛利率 %
     "f50": "total_assets",  # 总资产(元)
@@ -55,34 +60,45 @@ FIELD_MAP = {
 
 
 def _get_json(url: str, params: dict, retries: int = 4,
-              alt_url: str | None = None) -> dict[str, Any]:
-    """带退避重试的 GET。东财 push2 在高峰时段会突发 502/429（可持续几分钟）。
+              alt_url: str | None = None,
+              alt_urls: list[str] | None = None,
+              deadline: float | None = None) -> dict[str, Any]:
+    """带退避重试的 GET，可轮流在多个镜像主机上重试。
 
-    这里重试必须"快"：每次最多 ~10-20s 就放弃，交给外层整体重试
-    （workflow 自动重试 / NAS 定时补跑）。若单页长时间重试，整个任务会
-    卡几小时最后仍失败——比快速失败更糟。
+    这台 NAS 的外连 TCP 会被间歇性重置（RemoteDisconnected），且**按主机名
+    分别发生**：同一时刻 A 主机连续失败、B 主机正常。所以一次调用失败后
+    不是简单等一会儿再打同一台，而是换下一台镜像；超过 deadline 秒放弃，
+    交给外层整体重试。
     """
+    candidates: list[str] = []
+    for u in [url] + ([alt_url] if alt_url else []) + list(alt_urls or []):
+        if u and u not in candidates:
+            candidates.append(u)
+    attempts = max(1, retries) * len(candidates)
+    t0 = time.time()
     last: Exception | None = None
-    candidates = [url] + ([alt_url] if alt_url and alt_url != url else [])
-    for base in candidates:
-        for i in range(retries):
-            try:
-                r = requests.get(base, params=params,
-                                 headers={"User-Agent": UA}, timeout=20)
-                r.raise_for_status()
-                return r.json()
-            except requests.exceptions.HTTPError as e:
-                last = e
-                # 5xx/429 退避，封顶 6s；其它 4xx 稍等
-                if e.response is not None and 500 <= e.response.status_code <= 599:
-                    wait = min(1.5 ** (i + 1), 6.0)
-                else:
-                    wait = 1.0
-            except requests.exceptions.RequestException as e:
-                last = e
-                wait = min(1.5 * (i + 1), 6.0)
-            if i == retries - 1:
-                break
+    for i in range(attempts):
+        base = candidates[i % len(candidates)]
+        try:
+            r = requests.get(base, params=params,
+                             headers={"User-Agent": UA}, timeout=20)
+            r.raise_for_status()
+            return r.json()
+        except requests.exceptions.HTTPError as e:
+            last = e
+            code = getattr(e.response, "status_code", None)
+            if code == 429 or (code and 500 <= code <= 599):
+                wait = min(1.5 ** (i + 1), 6.0)
+            elif code and 400 <= code < 500:
+                wait = 1.0
+            else:
+                wait = 1.0
+        except requests.exceptions.RequestException as e:
+            last = e
+            wait = min(1.5 * (i + 1), 6.0)
+        if deadline is not None and time.time() - t0 > deadline:
+            break
+        if i < attempts - 1:
             time.sleep(wait + random.uniform(0, 1.0))   # 加抖动，避免与东财限流同频撞击
     if last is not None:
         raise last
@@ -97,10 +113,14 @@ def fetch_snapshot(fs: str, fields: list[str]) -> pd.DataFrame:
     per_page = 100   # 东财 clist 每页最多返回 100 条，pz 再大也被截断
     total = None
     while True:
-        data = _get_json(CLIST_URL, {
-            "pn": page, "pz": per_page, "po": 1, "np": 1, "fltt": 2, "invt": 2,
-            "fid": "f3", "fs": fs, "fields": fld,
-        }, alt_url=CLIST_URL_ALT).get("data")
+        try:
+            payload = _get_json(CLIST_URL, {
+                "pn": page, "pz": per_page, "po": 1, "np": 1, "fltt": 2, "invt": 2,
+                "fid": "f3", "fs": fs, "fields": fld,
+            }, retries=8, alt_urls=CLIST_MIRRORS + [CLIST_URL_ALT], deadline=90)
+        except Exception as e:
+            raise RuntimeError(f"快照第 {page} 页抓取失败：{type(e).__name__}: {e}") from e
+        data = payload.get("data")
         if not data:
             break
         total = data.get("total", total)
@@ -111,7 +131,11 @@ def fetch_snapshot(fs: str, fields: list[str]) -> pd.DataFrame:
         if total is not None and len(rows) >= total:
             break
         page += 1
-        time.sleep(0.5)   # 东财对高频翻页会 502，页间隔拉长到 0.5s
+        time.sleep(0.3)   # 东财对高频翻页会 502
+    # 完整性校验：拿到 total 却只收到一部分 = 中间丢页，宁可当失败重试，
+    # 也不要把残缺快照当成功落库（那会污染当日因子表）。
+    if total and len(rows) < total * 0.99:
+        raise RuntimeError(f"快照不完整：仅 {len(rows)}/{total} 条")
     df = pd.DataFrame(rows)
     df = df.rename(columns={k: v for k, v in FIELD_MAP.items() if k in df.columns})
     return df
