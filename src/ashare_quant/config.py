@@ -44,8 +44,27 @@ class Config:
         self.w_momentum: float = _env("W_MOMENTUM", 1.0)
         self.w_lowvol: float = _env("W_LOWVOL", 0.5)     # 低波动（历史60日真实波动率，默认权重较小）
 
-        # 剔除涨停板（当日无法真实买入，避免“看得见买不进”）
-        self.exclude_limit_up: bool = _env("EXCLUDE_LIMIT_UP", True)
+        # 剔除涨停板（默认不剔）：涨停是实时盘口状态，封板可能随时打开，不代表全天不能买入。
+        # 保留逻辑供想剔的用户开 EXCLUDE_LIMIT_UP=true；默认 False 不过度排除真实可买标的。
+        self.exclude_limit_up: bool = _env("EXCLUDE_LIMIT_UP", False)
+
+        # ---- 动量结构（P1：剔短期反转，避免单期动量踩 A 股反转陷阱）----
+        # A股 ≤1 个月强反转、3-12 个月动量有效。单期 60 日动量夹在中间不上不下。
+        # 用"中期动量 = 窗口内涨幅 − 近月涨幅"（12-1 式），在 cli 用已抓的 K 线收盘补算
+        # ret_120 / ret_20 两列，动量因子优先取二者差。缺失时回退单期 ret_60。
+        self.momentum_window: int = _env("MOMENTUM_WINDOW", 120)          # 中期动量回看交易日
+        self.momentum_reverse_win: int = _env("MOMENTUM_REVERSE_WIN", 20) # 剔除的近月反转窗口
+        # 动量与低波动天然相关(强势股通常低波动)，用两者组合后可加，此处保留可调。
+        self.momentum_reverse_weight: float = _env("MOMENTUM_REVERSE_W", 1.0)
+
+        # ---- 深检硬雷区排序惩罚（P0）----
+        # 商誉/存贷双高/质押 等硬雷区此前只打"回避·雷区"标签、不影响排序，雷区股仍
+        # 可按 score_adj 排进 Top。这里对硬雷区统一扣 risk_penalty，把它压出榜单，
+        # 与清洗层剔 ST/负净资产的口径一致：雷区不是提示，是要付出排序代价。
+        self.risk_penalty: float = _env("RISK_PENALTY", 2.0)   # 硬雷区对 score_adj 的扣分
+
+        # 因子相关性诊断：run 时打印价值/质量/动量/低波两两相关，暴露隐性重复计分。
+        self.print_factor_corr: bool = _env("PRINT_FACTOR_CORR", True)
 
         # ---- 深度校验（基本面/成长/技术面/雷区）----
         self.deep_top: int = _env("DEEP_TOP", 50)      # 对综合分前 N 名做深度校验
@@ -89,9 +108,15 @@ class Config:
 
         # ---- 深度校验并发 ----
 
-        # ---- 大基金（国家队/社保/公募）新增持股加成 ----
-        self.fund_bonus_new: float = _env("FUND_BONUS_NEW", 0.5)   # 本季新增持大基金 → 分数加成
-        self.fund_bonus_hold: float = _env("FUND_BONUS_HOLD", 0.25)  # 持续持有大基金 → 分数加成
+        # ---- 大基金（国家队/社保/公募）持股加成 ----
+        # 范围：前 fund_top_n 大股东（默认前二十大），按持股比例降序取。东财接口自带
+        # 持股比例 HOLD_NUM_RATIO 与环比 CHANGE_RATIO，据此看大基金**持股比例环比**：
+        #   增持/新进 → fund_bonus_new(高)；持平持有 → fund_bonus_hold(中)；减持 → fund_bonus_cut(负,压排名)。
+        self.fund_top_n: int = _env("FUND_TOP_N", 20)          # 看前 N 大股东（原只前十大）
+        self.fund_bonus_new: float = _env("FUND_BONUS_NEW", 0.5)   # 大基金本季增持/新进 → 分数加成
+        self.fund_bonus_hold: float = _env("FUND_BONUS_HOLD", 0.25)  # 大基金持平持有 → 分数加成
+        self.fund_bonus_cut: float = _env("FUND_BONUS_CUT", -0.2)  # 大基金减持 → 扣分（环比为负）
+        self.fund_change_thresh: float = _env("FUND_CHANGE_THRESH", 0.05)  # 环比增减判定阈值(%)
         self.fund_keywords: list[str] = [k.strip() for k in
             os.environ.get("FUND_KEYWORDS",
                 "社保基金,全国社保,基本养老保险,养老金,中央汇金,证金,中国证券金融,"
@@ -132,7 +157,10 @@ class Config:
                 "创新药,医疗器械,生物科技,信创,国产软件,操作系统,数据要素,云计算,网络安全,"
                 "量子科技,工业软件,减速器,一体化压铸,固态电池,氢能源,碳纤维,稀土,算力服务器").split(",")
             if k.strip()]
-        self.industry_bonus: float = _env("INDUSTRY_BONUS", 0.5)   # 命中产业政策时的综合分加成
+        # 命中产业政策时的综合分加成。默认 0.3（原 0.5 减弱）：离散加分量级与 z-score
+        # 因子(±3)不同量纲，过高会让 Top 在热门行业(半导体/算力)高度抱团、贝塔集中、
+        # 回撤被行业放大。0.3 是产业逻辑的轻倾斜，不至于盖过纯因子分。
+        self.industry_bonus: float = _env("INDUSTRY_BONUS", 0.3)
 
         # ---- 财务三期加权（基本面深度校验口径） ----
         # 取最近 3 个报告期，按 w0(最新)/w1/w2 加权，权重可调，建议和为 1.0。

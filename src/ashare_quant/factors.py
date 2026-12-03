@@ -37,8 +37,12 @@ def _raw_value(df: pd.DataFrame) -> pd.Series:
     """价值因子：账面市值比 + 盈利收益率，二者取可用者的平均。"""
     idx = df.index
     btob = np.where(df["pb"] > 0, 1.0 / df["pb"], np.nan)
-    etop = np.where((df["net_profit"] > 0) & (df["mktcap"] > 0),
-                    df["net_profit"] / df["mktcap"], np.nan)
+    # 盈利收益率 = net_profit(f45, 东财 TTM 口径)/总市值。
+    # net_profit<=0 时视为无盈利收益(=0, 而非 NaN)：避免"低PB但亏损"的价值陷阱票
+    # 退化成只看 1/PB 而排进前排——亏损股不该因 PB 低就被当"便宜"。
+    etop = np.where(df["mktcap"] > 0,
+                    np.where(df["net_profit"] > 0, df["net_profit"] / df["mktcap"], 0.0),
+                    np.nan)
     zv = pd.Series(btob, index=idx)
     ze = pd.Series(etop, index=idx)
     zv = zscore(winsorize(zv)).replace([np.inf, -np.inf], np.nan)
@@ -59,8 +63,19 @@ def _raw_quality(df: pd.DataFrame) -> pd.Series:
     return pd.concat(parts, axis=1).mean(axis=1, skipna=True).fillna(0.0)
 
 
-def _raw_momentum(df: pd.DataFrame) -> pd.Series:
-    """动量因子：60 日涨跌幅（回看趋势，反向排除短期过热见 score）。缺列/全空时归 0。"""
+def _raw_momentum(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
+    """动量因子：优先"中期动量剔近月反转"（12-1 式），缺失时回退单期 ret_60。
+
+    单期 60 日动量在 A股夹在短期反转与中长期动量之间、有效性偏弱。当 cli 已补算
+    ret_120（中长期窗口涨幅）与 ret_20（近月涨幅）两列时，取 mid = ret_120 − w·ret_20，
+    把近月强反转剔除。缺任一列/全空时回退 ret_60，再缺则归 0。
+    """
+    if cfg is not None and "ret_120" in df.columns and "ret_20" in df.columns:
+        r120 = df["ret_120"].astype(float)
+        r20 = df["ret_20"].astype(float)
+        if r120.notna().any():
+            mid = r120 - cfg.momentum_reverse_weight * r20
+            return zscore(winsorize(mid)).fillna(0.0)
     if "ret_60" not in df.columns or df["ret_60"].isna().all():
         return pd.Series(0.0, index=df.index)
     return zscore(winsorize(df["ret_60"].astype(float))).fillna(0.0)
@@ -91,6 +106,18 @@ def size_neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.Seri
     return out
 
 
+def factor_corr(df: pd.DataFrame) -> pd.DataFrame:
+    """四因子两两相关矩阵（去相关诊断）：价值/质量/动量/低波高度相关意味着隐性重复计分。
+
+    本函数只输出诊断，不改因子——完整正交化会破坏回测口径。用户可据此调权重或
+    对强相关因子对做残差化。缺失的因子列自动跳过。
+    """
+    cols = [c for c in ("f_value", "f_quality", "f_momentum", "f_lowvol") if c in df.columns]
+    if len(cols) < 2:
+        return pd.DataFrame()
+    return df[cols].corr()
+
+
 def industry_policy_bonus(df: pd.DataFrame, cfg: Config) -> pd.Series:
     """行业/产业政策因子：命中政策扶持行业关键词 → +1（再乘配置加成），否则 0。
 
@@ -109,7 +136,7 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
 
     d["f_value"] = _raw_value(d)
     d["f_quality"] = _raw_quality(d)
-    d["f_momentum"] = _raw_momentum(d)
+    d["f_momentum"] = _raw_momentum(d, cfg)
     d["f_lowvol"] = _raw_lowvol(d, vol_map)
     d["f_industry"] = industry_policy_bonus(d, cfg)
 

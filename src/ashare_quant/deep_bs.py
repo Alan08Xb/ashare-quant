@@ -64,7 +64,8 @@ def _deep_one_bs(code: str, name: str | None, cfg: Config) -> dict | None:
     d["pattern_platform"] = pat_platform
     d["pattern_adj"] = float(cfg.pattern_bonus if (pat_yearly or pat_platform) else 0.0)
     d["chip_adj"] = chip_adjust(d, cfg)
-    badges, rec = _badges(d, cfg)
+    badges, rec, hard_risk = _badges(d, cfg)
+    d["hard_risk"] = hard_risk   # 与东财深检同列，apply_deep_adj 可统一扣雷区分
     d["badges"] = " | ".join(badges) if badges else "数据不足"
     d["rec"] = rec
     return d

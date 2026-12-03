@@ -64,10 +64,11 @@ def test_badges_flags_risk_and_recommendation():
          "gross_margin": 50.0, "np_yoy": 45.0, "goodwill_ratio": 0.05,
          "debt": 40.0, "cd_double": False, "ar_ratio": 0.2, "pledge": 0.1,
          "price_perc": 0.5}
-    badges, rec = _badges(d, cfg)
+    badges, rec, hard_risk = _badges(d, cfg)
     assert any("ROE≥15%：3/3年" in b for b in badges)
     assert "现金流" in " ".join(badges)
     assert rec == "优选·可分批观察"
+    assert hard_risk is False   # 无雷区 → 不进排序惩罚
 
 
 def test_badges_high_goodwill_triggers_avoid():
@@ -78,9 +79,10 @@ def test_badges_high_goodwill_triggers_avoid():
          "gross_margin": 20.0, "np_yoy": -10.0, "goodwill_ratio": 0.6,
          "debt": 45.0, "cd_double": False, "ar_ratio": 0.3, "pledge": 0.1,
          "price_perc": 0.5}
-    badges, rec = _badges(d, cfg)
+    badges, rec, hard_risk = _badges(d, cfg)
     assert any("商誉" in b and "⚠" in b for b in badges)
     assert rec == "回避·雷区"
+    assert hard_risk is True   # 高商誉 = 硬雷区 → apply_deep_adj 会扣分
 
 
 def test_chip_concentration_output():
@@ -113,8 +115,9 @@ def test_chip_conc_badge_flagged():
          "cash_ratio": 1.4, "gross_margin": 40.0, "np_yoy": 20.0,
          "goodwill_ratio": 0.03, "debt": 30.0, "cd_double": False,
          "ar_ratio": 0.15, "pledge": 0.05, "price_perc": 0.5}
-    badges, _ = _badges(d, cfg)
+    badges, _, hard_risk = _badges(d, cfg)
     assert any("筹码集中✓" in b for b in badges)
+    assert hard_risk is False
 
 
 def test_pattern_yearly_pullback_uptrend_then_dip():

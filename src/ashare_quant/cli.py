@@ -102,6 +102,22 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
 
+    # P1 动量结构：用已抓 K 线补算中期动量列。A股 ≤1 个月强反转、3-12 月动量有效，
+    # 单期 60 日动量夹在中间有效性偏弱。补 ret_120(中长期窗口)与 ret_20(近月)两列，
+    # _raw_momentum 取"ret_120 − w·ret_20"剔除近月反转。缺失 code 的列置 NaN → 因子回退 ret_60。
+    def _ret_n(s, n):
+        if s is None or len(s) <= n:
+            return float("nan")
+        base = s.iloc[-1 - n]
+        if not base or base != base or base <= 0:   # 防 0/NaN 收盘 → 除零，只丢这一只
+            return float("nan")
+        return float((s.iloc[-1] / base - 1) * 100)
+
+    uni["ret_120"] = uni["code"].astype(str).map(
+        lambda c: _ret_n(closes.get(str(c).zfill(6)), cfg.momentum_window))
+    uni["ret_20"] = uni["code"].astype(str).map(
+        lambda c: _ret_n(closes.get(str(c).zfill(6)), cfg.momentum_reverse_win))
+
     # 新浪源若已回填静态库(行业/ROE/毛利/净利/上市日)，quality 与 industry_bonus 已生效，
     # 走和东财一样的单遍打分，不再两段式(那段只为补缺失基本面)。仅当新浪源且静态库也为空
     # (首次冷启动，只能靠 baostock 补)才走两段式，并加绝对质量门槛防低价垃圾股刷屏。
@@ -193,6 +209,17 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         print("[3/6] 计算因子并打分...")
         first_pass = compute_factors(uni, cfg, vol_map)
         scored = first_pass
+
+    # P1 去相关诊断：打印全市场四因子两两相关，暴露隐性重复计分(不改分，只提示)。
+    if cfg.print_factor_corr:
+        try:
+            from .factors import factor_corr
+            fc = factor_corr(first_pass)
+            if not fc.empty:
+                print("\n因子两两相关（全市场 | 去相关诊断，仅提示不干预）：", file=sys.stderr)
+                print(fc.round(2).to_string(), file=sys.stderr)
+        except Exception as e:
+            print(f"      !! 因子相关性诊断失败（{type(e).__name__}: {e}）", file=sys.stderr)
 
     cand = scored.sort_values("rank").head(max(cfg.top_n, cfg.deep_top))
     top = cand.head(cfg.top_n)

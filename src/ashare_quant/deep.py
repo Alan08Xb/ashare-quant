@@ -365,32 +365,60 @@ def pledge_ratio(code: str) -> float | None:
 
 
 def fund_holding(code: str, cfg: Config) -> dict:
-    """看最新两个季报的十大股东里是否有大基金（国家队/社保/养老金/公募），判断是否新增。
+    """看前 fund_top_n 大股东的持股比例环比与是否新进（东财自带字段）。
 
-    返回 {ok, new, hold, names, bonus}。hold=当前季在榜，new=当前季在榜但上一季不在。
+    用东财 RPT_F10_EH_HOLDERS 的 HOLD_NUM_RATIO(持股比例%) / CHANGE_RATIO(环比%) /
+    HOLDER_NEW(新进)，判定大基金是 增持/新进(高加分)、持平持有(中加分)、还是减持(扣分)。
+    范围从前十大扩到前 fund_top_n(默认20)大股东，信号从"是否在榜"改为"持股比例环比"。
+    返回 {ok, new, rising, hold, falling, names, ratio_sum, ratio_change, bonus}。
+    字段缺失(降级源)时环比归 0 → 退化为持平持有，绝不崩 run。
     """
-    out = {"ok": False, "new": False, "hold": False, "names": [], "bonus": 0.0}
+    out = {"ok": False, "new": False, "rising": False, "hold": False, "falling": False,
+           "names": [], "ratio_sum": 0.0, "ratio_change": 0.0, "bonus": 0.0}
     try:
-        h = fetch_top_holders(code, size=30)
+        h = fetch_top_holders(code, size=max(2 * cfg.fund_top_n, 30))
         if h.empty or "END_DATE" not in h.columns or "HOLDER_NAME" not in h.columns:
             return out
         h = h.assign(_d=pd.to_datetime(h["END_DATE"], errors="coerce")).dropna(subset=["_d"])
-        h = h.sort_values("_d")
-        dates = h["_d"].unique()
-        if len(dates) < 1:
+        if h.empty:
             return out
-        def names_for(d):
-            return set(h[h["_d"] == d]["HOLDER_NAME"].astype(str))
-        latest, prev = names_for(dates[-1]), names_for(dates[-2]) if len(dates) > 1 else set()
-        found = {n for n in latest if any(kw in n for kw in cfg.fund_keywords)}
-        if not found:
+        # 只看最新报告期；东财 CHANGE_RATIO 已是各股东相对上期的环比
+        latest_d = h["_d"].max()
+        cur = h[h["_d"] == latest_d].copy()
+        if "HOLD_NUM_RATIO" in cur.columns:
+            cur["HOLD_NUM_RATIO"] = pd.to_numeric(cur["HOLD_NUM_RATIO"], errors="coerce")
+            cur = cur.sort_values("HOLD_NUM_RATIO", ascending=False)
+        cur = cur.head(cfg.fund_top_n)   # 前 fund_top_n 大股东
+        found = cur[cur["HOLDER_NAME"].astype(str).apply(
+            lambda n: any(kw in n for kw in cfg.fund_keywords))]
+        if found.empty:
             return out
-        is_new = not (found & prev) if prev else True  # 无可比上季时按“新增”计(更谨慎标注)
-        out.update({
-            "ok": True, "new": bool(is_new), "hold": bool(not is_new),
-            "names": sorted(found),
-            "bonus": float(cfg.fund_bonus_new if is_new else cfg.fund_bonus_hold),
-        })
+        names = sorted(set(found["HOLDER_NAME"].astype(str)))
+        ratio = (pd.to_numeric(found.get("HOLD_NUM_RATIO"), errors="coerce")
+                 if "HOLD_NUM_RATIO" in found.columns else None)
+        ratio_sum = float(ratio.fillna(0.0).sum()) if ratio is not None else 0.0
+        chg = (pd.to_numeric(found.get("CHANGE_RATIO"), errors="coerce")
+               if "CHANGE_RATIO" in found.columns else None)
+        ratio_change = float(chg.fillna(0.0).sum()) if chg is not None else 0.0
+        # 新进：东财 HOLDER_NEW 标记；字段缺失时视为未标记(保守)
+        is_new = False
+        if "HOLDER_NEW" in found.columns:
+            is_new = bool(pd.to_numeric(found.get("HOLDER_NEW"), errors="coerce")
+                          .fillna(0).gt(0).any())
+        th = cfg.fund_change_thresh
+        rising = ratio_change > th
+        falling = ratio_change < -th
+        if falling:
+            bonus = float(cfg.fund_bonus_cut)
+        elif rising or is_new:
+            bonus = float(cfg.fund_bonus_new)
+        else:
+            bonus = float(cfg.fund_bonus_hold)
+        out.update({"ok": True, "new": bool(is_new), "rising": bool(rising),
+                    "hold": bool(not rising and not falling and not is_new),
+                    "falling": bool(falling), "names": names,
+                    "ratio_sum": round(ratio_sum, 2), "ratio_change": round(ratio_change, 2),
+                    "bonus": bonus})
         return out
     except Exception:
         return out
@@ -466,8 +494,11 @@ def quality_ok(d: dict, cfg: Config) -> bool:
             and cr >= cfg.cashflow_min)
 
 
-def _badges(d: dict, cfg: Config) -> tuple[list[str], str]:
-    """生成信号徽章 + 一个规则化建议标签。"""
+def _badges(d: dict, cfg: Config) -> tuple[list[str], str, bool]:
+    """生成信号徽章 + 一个规则化建议标签。返回 (徽章, 建议, 是否硬雷区)。
+
+    hard_risk 单独返回，供 _deep_one 存入信号列，让 apply_deep_adj 能对雷区股扣分。
+    """
     b: list[str] = []
     hard_risk = False
 
@@ -543,7 +574,7 @@ def _badges(d: dict, cfg: Config) -> tuple[list[str], str]:
             rec = "质地好·等买点"
     else:
         rec = "一般·观望"
-    return b, rec
+    return b, rec, hard_risk
 
 
 def _deep_one(code: str, s, cfg: Config) -> dict | None:
@@ -583,7 +614,16 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
             d["fund_ok"] = fund.get("ok", False)
             d["pledge"] = pl
             d["fund_bonus"] = fh.get("bonus", 0.0)
-            d["fund_state"] = "新增" if fh.get("new") else ("持有" if fh.get("hold") else "无")
+            if fh.get("falling"):
+                d["fund_state"] = "减持"
+            elif fh.get("new"):
+                d["fund_state"] = "新增"
+            elif fh.get("rising"):
+                d["fund_state"] = "增持"
+            elif fh.get("hold"):
+                d["fund_state"] = "持有"
+            else:
+                d["fund_state"] = "无"
             d["buy"], d["stop"] = bz.get("buy"), bz.get("stop")
             d["ma20"] = bz.get("ma20")
             d["cost_line"] = bz.get("cost_line")
@@ -594,9 +634,12 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
             # 回踩年线/平台突破高度相关，同时命中偏少；加分封顶 1×，避免叠加高估。
             d["pattern_adj"] = float(cfg.pattern_bonus if (pat_yearly or pat_platform) else 0.0)
             d["chip_adj"] = chip_adjust(d, cfg)
-            badges, rec = _badges(d, cfg)
-            if fh.get("new"):
-                badges.insert(0, "大基金新增✓")
+            badges, rec, hard_risk = _badges(d, cfg)
+            d["hard_risk"] = hard_risk   # 供 apply_deep_adj 对硬雷区做排序惩罚(压出榜单)
+            if fh.get("falling"):
+                badges.insert(0, "大基金减持⚠")
+            elif fh.get("new") or fh.get("rising"):
+                badges.insert(0, "大基金增持✓")
             elif fh.get("hold"):
                 badges.insert(0, "大基金持有")
             if d["chip_adj"] >= 0.4:

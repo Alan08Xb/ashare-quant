@@ -46,7 +46,7 @@ FIELD_MAP = {
     "f26": "ipo_date",      # 上市日期 YYYYMMDD
     "f37": "roe",           # 净资产收益率(加权) %
     "f40": "revenue",       # 营业收入(元)
-    "f45": "net_profit",    # 净利润(元)
+    "f45": "net_profit",    # 净利润(TTM,元)——价值因子盈利收益率用此口径，已确认东财返回 TTM
     "f46": "np_yoy",        # 净利润同比 %
     "f49": "gross_margin",  # 销售毛利率 %
     "f50": "total_assets",  # 总资产(元)

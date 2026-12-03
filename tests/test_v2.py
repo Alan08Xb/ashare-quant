@@ -61,30 +61,44 @@ def test_buy_zone_uptrend():
     assert bz["stop"] < bz["buy"]  # 止损在买入下方
 
 
-def test_fund_holding_new_detected(monkeypatch):
+def test_fund_holding_rising_detected(monkeypatch):
+    """大基金持股比例环比上升 → 增持加分(fund_bonus_new)。"""
     cfg = _cfg()
-    rows = []
-    for q, names in [("2025-12-31", ["某某投资公司"]),
-                     ("2026-09-30", ["某某投资公司", "全国社保基金一一七组合"])]:
-        for rk, n in enumerate(names, 1):
-            rows.append({"END_DATE": q, "HOLDER_NAME": n, "HOLDER_RANK": rk})
+    rows = [{"END_DATE": "2026-09-30", "HOLDER_NAME": "某某投资公司", "HOLDER_RANK": 1,
+             "HOLD_NUM_RATIO": 9.0, "CHANGE_RATIO": 0.0, "HOLDER_NEW": 0},
+            {"END_DATE": "2026-09-30", "HOLDER_NAME": "全国社保基金一一七组合", "HOLDER_RANK": 2,
+             "HOLD_NUM_RATIO": 5.0, "CHANGE_RATIO": 1.8, "HOLDER_NEW": 0}]
     fake = pd.DataFrame(rows)
     monkeypatch.setattr("ashare_quant.deep.fetch_top_holders", lambda code, size: fake)
     out = fund_holding("600519", cfg)
-    assert out["ok"] and out["new"] is True
+    assert out["ok"] and out["rising"] is True
     assert out["bonus"] == cfg.fund_bonus_new
+    assert out["ratio_change"] >= 1.0
     assert any("社保" in n for n in out["names"])
 
 
-def test_fund_holding_hold_no_new(monkeypatch):
+def test_fund_holding_falling_deducts(monkeypatch):
+    """大基金持股比例环比下降 → 减持扣分(fund_bonus_cut)，不是给加分。"""
     cfg = _cfg()
-    rows = []
-    for q in ["2025-12-31", "2026-09-30"]:
-        rows.append({"END_DATE": q, "HOLDER_NAME": "中央汇金资产管理", "HOLDER_RANK": 1})
+    rows = [{"END_DATE": "2026-09-30", "HOLDER_NAME": "中央汇金资产管理", "HOLDER_RANK": 1,
+             "HOLD_NUM_RATIO": 20.0, "CHANGE_RATIO": -3.0, "HOLDER_NEW": 0}]
     fake = pd.DataFrame(rows)
     monkeypatch.setattr("ashare_quant.deep.fetch_top_holders", lambda code, size: fake)
     out = fund_holding("600519", cfg)
-    assert out["ok"] and out["new"] is False and out["hold"] is True
+    assert out["ok"] and out["falling"] is True
+    assert out["bonus"] == cfg.fund_bonus_cut
+    assert out["ratio_change"] < 0
+
+
+def test_fund_holding_hold_flat(monkeypatch):
+    """大基金持平持有（环比≈0）→ 中加分(fund_bonus_hold)。"""
+    cfg = _cfg()
+    rows = [{"END_DATE": "2026-09-30", "HOLDER_NAME": "中央汇金资产管理", "HOLDER_RANK": 1,
+             "HOLD_NUM_RATIO": 20.0, "CHANGE_RATIO": 0.0, "HOLDER_NEW": 0}]
+    fake = pd.DataFrame(rows)
+    monkeypatch.setattr("ashare_quant.deep.fetch_top_holders", lambda code, size: fake)
+    out = fund_holding("600519", cfg)
+    assert out["ok"] and out["hold"] is True
     assert out["bonus"] == cfg.fund_bonus_hold
 
 

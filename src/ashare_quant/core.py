@@ -81,10 +81,19 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
         cand["pattern_adj"] = cand["code"].astype(str).map(
             lambda c: deep.loc[c, "pattern_adj"] if c in deep.index else 0.0)
         cand["industry_adj"] = cand["f_industry"] if "f_industry" in cand.columns else 0.0
+        # P0 雷区排序惩罚：硬雷区(商誉/存贷双高/质押高)扣 risk_penalty，把它压出榜单，
+        # 与清洗层剔 ST/负净资产同口径。baostock 兜底深检(deep_bs)无 hard_risk 列 → 全 0。
+        if "hard_risk" in deep.columns:
+            cand["risk_pen"] = cand["code"].astype(str).map(
+                lambda c: (float(cfg.risk_penalty) if deep.loc[c, "hard_risk"] else 0.0)
+                if c in deep.index else 0.0)
+        else:
+            cand["risk_pen"] = 0.0
         cand["score_adj"] = cand["score"] + cand["industry_adj"] + cand["fund_bonus"] \
-            + cand["chip_adj"] + cand["pattern_adj"]
+            + cand["chip_adj"] + cand["pattern_adj"] - cand["risk_pen"]
     else:
         cand["fund_bonus"] = 0.0
+        cand["risk_pen"] = 0.0
         cand["score_adj"] = cand["score"] + (cand["f_industry"] if "f_industry" in cand.columns else 0.0)
     cand["rank"] = cand["score_adj"].rank(ascending=False, method="first")
     cand = cand.sort_values("rank")
