@@ -1,0 +1,18 @@
+{
+  "source": "eastmoney",
+<<<<<<<< HEAD:data/dailydb/20261126/meta.json
+  "universe": "5565 → 1285 只 | 行业数 119 | 市值中位数 118 亿",
+========
+  "universe": "5566 → 3061 只 | 行业数 126 | 市值中位数 76 亿",
+>>>>>>>> 43f89e8 (东财数据仓库 2026-12-03):data/dailydb/20261203/meta.json
+  "w_value": 1.0,
+  "w_quality": 1.5,
+  "w_momentum": 1.0,
+  "w_lowvol": 0.5,
+  "size_neutral": true,
+  "topn": 50,
+  "vol_days": 60,
+  "fund_bonus_new": 0.5,
+  "exclude_industry": "地产,房地产",
+  "degraded": false
+}
