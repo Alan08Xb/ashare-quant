@@ -120,6 +120,21 @@ def test_chip_conc_badge_flagged():
     assert hard_risk is False
 
 
+def test_cd_double_nan_is_not_risk():
+    """存贷双高字段为 NaN(数据缺失)时不得误判为硬雷区——bool(NaN)==True 是真值陷阱，
+    会把数据缺失的银行/缺数票误杀成雷区。"""
+    cfg = Config()
+    d = {"tech_ok": True, "ma_state": "多头", "close_vs_ma20": 0.02,
+         "vol_state": "平量", "vol_ratio": 1.0, "chip_ok": False,
+         "fund_ok": True, "roe_n": 3, "roe_years": 3, "cash_ratio": 1.4,
+         "gross_margin": 40.0, "np_yoy": 20.0, "goodwill_ratio": 0.03,
+         "debt": 30.0, "cd_double": float("nan"), "ar_ratio": 0.15,
+         "pledge": 0.05, "price_perc": 0.5}
+    badges, rec, hard_risk = _badges(d, cfg)
+    assert hard_risk is False
+    assert "存贷双高" not in " ".join(badges)
+
+
 def test_pattern_yearly_pullback_uptrend_then_dip():
     """构造：年线(250日)约10 → 最近60日内先跌破年线→上穿→冲高→缩量回踩不破年线。应命中。"""
     # 250 日横盘 10 → 年线≈10；随后 60 日走完"跌破→上穿→冲高→回踩"

@@ -546,7 +546,9 @@ def _badges(d: dict, cfg: Config) -> tuple[list[str], str, bool]:
     db = d.get("debt")
     if pd.notna(db) and db > cfg.debt_max:
         b.append(f"高负债⚠({db:.0f}%)")
-    if d.get("cd_double"):
+    # 注意：cd_double 必须用 `is True` 判定——数据缺失时它是 NaN，而 bool(NaN)==True，
+    # 用真值判断会把"存贷双高数据缺失"的银行/缺数票误判成硬雷区(系统性误杀低估值银行)。
+    if d.get("cd_double") is True:
         b.append("存贷双高❌"); hard_risk = True
     ar = d.get("ar_ratio")
     if pd.notna(ar) and ar > 0.5:
