@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 import requests
@@ -85,6 +86,51 @@ def _call(cfg: Config, prompt: str) -> str:
     return content.strip()
 
 
+# 股票代码在 AI 输出里恒为 名称(NNNNNN) 括号格式
+_DUP_CODE_RE = re.compile(r"\((\d{6})\)")
+# 分档段落标题：独立行，以 ###/【/⚠️💡📋🎯 开头，或含（N 只）
+_DUP_SEC_RE = re.compile(r"^(#{1,3}\s|【|⚠️|💡|📋|🎯|■|▶)|（\d+\s*只）")
+
+
+def _find_dup_codes(text: str) -> list[tuple[str, list[str]]]:
+    """检测同一代码是否出现在多个分档段落（互斥分档不允许跨段重复点名）。
+
+    段落按独立行标题切分；返回 [(代码, [所在段落标题...]), ...]。
+    """
+    sections: list[tuple[str, str]] = []
+    cur_title, cur = "开头", []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if _DUP_SEC_RE.search(s):
+            if cur:
+                sections.append((cur_title, "\n".join(cur)))
+            cur_title = s[:30]
+            cur = [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        sections.append((cur_title, "\n".join(cur)))
+    loc: dict[str, list[str]] = {}
+    for title, body in sections:
+        for c in set(_DUP_CODE_RE.findall(body)):
+            loc.setdefault(c, []).append(title)
+    return [(c, ts) for c, ts in loc.items() if len(ts) > 1]
+
+
+def _call_consistent(cfg: Config, prompt: str, view: str) -> str:
+    """调用并校验分档互斥：同一代码出现在多个分档时，带纠正提示重试一次。"""
+    text = _call(cfg, prompt)
+    dups = _find_dup_codes(text)
+    if not dups:
+        return text
+    detail = "；".join(f"{c}(同时出现在: {'/'.join(ts)})" for c, ts in dups)
+    print(f"[ai] {view} 分档重复: {detail}，带纠正重试一次", file=sys.stderr)
+    fix = (f"检查发现你的输出把同一只股票放进了多个分档：{detail}。"
+           "请修正：每只股票只能出现在一个分档里，按最严重特征归类，"
+           "删除重复点名，其余内容保持不变。直接输出修正后的完整内容，不要解释。")
+    return _call(cfg, prompt + "\n\n" + fix)
+
+
 def _header(meta: dict) -> str:
     return (f"股票池：{meta.get('universe','')}；因子权重 价值/质量/动量/低波="
             f"{meta.get('w_value')}/{meta.get('w_quality')}/{meta.get('w_momentum')}/{meta.get('w_lowvol')}；"
@@ -107,13 +153,15 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
     # ---- 第一轮：两个独立视角 ----
     p_fund = (
         "【基本面分析师】只看质地：ROE 持续性、现金流/净利、毛利、成长、雷区。"
-        "把候选分为 优质 / 一般 / 有雷 三档，各点名并给一句理由。不要讨论买点。\n\n" + data)
+        "把候选分为 优质 / 一般 / 有雷 三档，各点名并给一句理由。不要讨论买点。"
+        "硬性要求：每只股票只能分入一个档位，严禁重复出现在多个档位；"
+        "若同时符合多个档位特征，按最严重的一档归类。\n\n" + data)
     p_tech = (
         "【技术与筹码分析师】只看买点与筹码位置：均线/量能、获利盘比例、价格相对筹码成本线。"
         "特别指出：哪些是主力浮盈巨大的追高票（接盘风险大），哪些是基本面尚可但主力浮盈小或浮亏的低位机会。"
         "不要讨论财报质量。\n\n" + data)
     try:
-        fund_view = _call(cfg, p_fund)
+        fund_view = _call_consistent(cfg, p_fund, "基本面视角")
     except Exception as e:
         print(f"[ai] 基本面视角失败: {e}", file=sys.stderr)
         fund_view = f"（基本面分析失败：{e}）"
