@@ -52,11 +52,26 @@ def _call(cfg: Config, prompt: str) -> str:
         json={"model": cfg.ai_model,
               "messages": [{"role": "system", "content": _SYSTEM},
                            {"role": "user", "content": prompt}],
-              "temperature": 0.4, "max_tokens": 900},
+              "temperature": 0.4, "max_tokens": 2000},
         timeout=cfg.ai_timeout,
     )
     r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"].strip()
+    data = r.json()
+    try:
+        choice = data["choices"][0]
+        msg = choice["message"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise RuntimeError(f"响应结构异常: {e} | 响应前300字符: {json.dumps(data, ensure_ascii=False)[:300]}") from e
+    # 部分带思考的模型（deepseek-reasoner/v4 系等）content 可能为 null，
+    # 正文在 reasoning_content；max_tokens 截断时 content 也可能为空。
+    content = msg.get("content")
+    if content is None:
+        content = msg.get("reasoning_content") or ""
+    if not content:
+        raise RuntimeError(
+            f"模型返回空内容: finish_reason={choice.get('finish_reason')}, "
+            f"message字段={list(msg)}, 响应前300字符: {json.dumps(data, ensure_ascii=False)[:300]}")
+    return content.strip()
 
 
 def _header(meta: dict) -> str:
