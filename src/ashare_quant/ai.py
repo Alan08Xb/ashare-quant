@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 import requests
 
@@ -104,10 +105,12 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
     try:
         fund_view = _call(cfg, p_fund)
     except Exception as e:
+        print(f"[ai] 基本面视角失败: {e}", file=sys.stderr)
         fund_view = f"（基本面分析失败：{e}）"
     try:
         tech_view = _call(cfg, p_tech)
     except Exception as e:
+        print(f"[ai] 技术筹码视角失败: {e}", file=sys.stderr)
         tech_view = f"（技术分析失败：{e}）"
 
     # ---- 第二轮：交易员 + 风控终审 ----
@@ -121,6 +124,7 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
     try:
         final = _call(cfg, p_final)
     except Exception as e:
+        print(f"[ai] 终审失败: {e}", file=sys.stderr)
         final = f"（终审失败：{e}）"
 
     return ("### AI 多角色解读（基本面视角）\n\n" + fund_view
