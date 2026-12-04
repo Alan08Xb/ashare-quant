@@ -4,7 +4,7 @@
 #   1) git pull 最新代码
 #   2) python -m ashare_quant pull  → 东财抓取 + 落库 data/dailydb/ + data/static/ + data/history(本地)
 #   3) 拉取成功 → 提交推送 data/dailydb + data/static
-#   4) 无论成败 → workflow_dispatch 触发 GitHub Actions 分析（失败时分析侧自动降级新浪+baostock）
+#   4) pull+push 都成功 → workflow_dispatch 触发 GitHub Actions 分析；任一失败则不触发，等重试
 # 依赖：NAS 上已装 python3 + 本项目 venv + git；有 workflow 权限的 GH_TOKEN。
 # 用法：REPO_DIR=<路径> GH_TOKEN=<token> bash scripts/nas_pull.sh
 #       PUSH_ONLY=1 只补推本地已有数据（跳过拉取，用于 push 失败后的快速重试）
@@ -75,7 +75,10 @@ if [ "$PULL_RC" -eq 0 ]; then
   git config user.name "nas-pull[bot]" >/dev/null 2>&1
   git config user.email "nas@localhost" >/dev/null 2>&1
   git "${GIT_HTTP[@]}" fetch origin "$BRANCH" >/dev/null 2>&1 || true
-  git add data/dailydb data/static 2>/dev/null || true
+  # 目录可能不存在（首次运行/被清理），逐个 add，避免 pathspec 报错导致整条 add 失效
+  for p in data/dailydb data/static; do
+    [ -e "$p" ] && git add -A "$p"
+  done
   if ! git diff --cached --quiet; then
     git commit -m "东财数据仓库 $(date +%F)" >/dev/null 2>&1 || true
   fi
@@ -85,7 +88,15 @@ if [ "$PULL_RC" -eq 0 ]; then
   fi
 fi
 
-# 4) 触发分析任务（无论拉取成败都触发，失败时 Actions 走降级）
+# 4) 只有「pull 成功且 push 成功」才触发分析：数据没到远端时 trigger 只会让 Actions 跑降级分析，
+#    属于噪音。push 失败的重试由外层 nas_cron.sh / 下一次运行继续，这里一律不触发。
+if [ "$PULL_RC" -ne 0 ] || [ "${PUSH_RC:-0}" -ne 0 ]; then
+  echo "[nas_pull] 跳过 dispatch：pull_rc=$PULL_RC push_rc=${PUSH_RC:-0}（等重试成功后再触发）"
+  echo "[nas_pull] done, pull_rc=$PULL_RC push_rc=${PUSH_RC:-0}"
+  if [ "$PULL_RC" -eq 0 ]; then exit 4; fi
+  exit "$PULL_RC"
+fi
+
 API="https://api.github.com/repos/$REPO/actions/workflows/daily.yml/dispatches"
 if [ -n "$GH_TOKEN" ]; then
   DISPATCH_OK=0
