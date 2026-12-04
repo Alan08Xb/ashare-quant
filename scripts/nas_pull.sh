@@ -7,6 +7,7 @@
 #   4) 无论成败 → workflow_dispatch 触发 GitHub Actions 分析（失败时分析侧自动降级新浪+baostock）
 # 依赖：NAS 上已装 python3 + 本项目 venv + git；有 workflow 权限的 GH_TOKEN。
 # 用法：REPO_DIR=<路径> GH_TOKEN=<token> bash scripts/nas_pull.sh
+#       PUSH_ONLY=1 只补推本地已有数据（跳过拉取，用于 push 失败后的快速重试）
 # =====================================================================
 set -uo pipefail
 
@@ -15,45 +16,93 @@ VENV_PY="${VENV_PY:-$REPO_DIR/.venv/bin/python}"
 REPO="${REPO_OWNER:-Alan08Xb}/ashare-quant"
 BRANCH="${BRANCH:-main}"
 GH_TOKEN="${GH_TOKEN:-}"        # 需要 workflow 权限的 PAT（Settings→Developer settings→PAT，勾选 workflow）
+PUSH_ONLY="${PUSH_ONLY:-0}"     # 1 = 数据已拉到本地，只补推，不再重抓
+GIT_HTTP=(-c http.version=HTTP/1.1)   # 经本地 CONNECT 代理时 HTTP/2 更易被 RST
 
-echo "[nas_pull] $(date '+%F %T %Z') start"
+if [ "$PUSH_ONLY" -eq 1 ]; then
+  echo "[nas_pull] $(date '+%F %T %Z') start (PUSH_ONLY)"
+else
+  echo "[nas_pull] $(date '+%F %T %Z') start"
+fi
 cd "$REPO_DIR" || { echo "仓库目录不存在: $REPO_DIR"; exit 1; }
 
-# 1) 同步代码
-git pull --rebase --autostash >/dev/null 2>&1 || true
-# 冲突时 git 会把仓库留在 rebase/detached HEAD 状态，之后每天都会「提交成功、push 失败」。
-# 数据仓库冲突没有保留价值（当天会重抓），直接放弃这次 rebase。
-if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
-  echo "[nas_pull] !! pull 冲突，放弃本次 rebase，继续用本地分支"
-  git rebase --abort >/dev/null 2>&1 || true
+if [ "$PUSH_ONLY" -eq 1 ]; then
+  PULL_RC=0
+else
+  # 1) 同步代码
+  git "${GIT_HTTP[@]}" pull --rebase --autostash >/dev/null 2>&1 || true
+  # 冲突时 git 会把仓库留在 rebase/detached HEAD 状态，之后每天都会「提交成功、push 失败」。
+  # 数据仓库冲突没有保留价值（当天会重抓），直接放弃这次 rebase。
+  if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
+    echo "[nas_pull] !! pull 冲突，放弃本次 rebase，继续用本地分支"
+    git rebase --abort >/dev/null 2>&1 || true
+  fi
+
+  # 2) 东财拉取落库（429/5xx 内部按 PULL_RETRY_INTERVAL×PULL_RETRY_TIMES 重试）
+  echo "[nas_pull] 运行东财拉取任务..."
+  "$VENV_PY" -m ashare_quant pull
+  PULL_RC=$?
 fi
 
-# 2) 东财拉取落库（429/5xx 内部按 PULL_RETRY_INTERVAL×PULL_RETRY_TIMES 重试）
-echo "[nas_pull] 运行东财拉取任务..."
-"$VENV_PY" -m ashare_quant pull
-PULL_RC=$?
+# 推送：被拒(远端有本地没有的提交)或网络抖动时，fetch 后合并再重推，最多 3 轮。
+# 合并用 -X ours：数据文件冲突时保留本次刚抓到的本地版本（远端多出的提交主要是 Actions 生成的分析报告）。
+push_with_retry() {
+  local i
+  for i in 1 2 3; do
+    if git "${GIT_HTTP[@]}" push origin "HEAD:$BRANCH"; then
+      return 0
+    fi
+    echo "[nas_pull] !! push 第 $i 次失败，同步远端后重试…"
+    sleep $((i * 5))
+    if ! git "${GIT_HTTP[@]}" fetch origin "$BRANCH"; then
+      echo "[nas_pull] fetch 失败，仅重试推送"
+      continue
+    fi
+    if ! git merge-base --is-ancestor "origin/$BRANCH" HEAD; then
+      echo "[nas_pull] 远端有新提交，合并 origin/$BRANCH（冲突保留本地数据）…"
+      if ! git merge -X ours --no-edit "origin/$BRANCH"; then
+        echo "[nas_pull] !! 合并失败，放弃本次合并"
+        git merge --abort >/dev/null 2>&1 || true
+        git rebase --abort >/dev/null 2>&1 || true
+      fi
+    fi
+  done
+  return 1
+}
 
 # 3) 拉取成功 → 提交推送仓库（data/history 已 gitignored，只在本地积累回测，不提交）
 if [ "$PULL_RC" -eq 0 ]; then
   git config user.name "nas-pull[bot]" >/dev/null 2>&1
   git config user.email "nas@localhost" >/dev/null 2>&1
+  git "${GIT_HTTP[@]}" fetch origin "$BRANCH" >/dev/null 2>&1 || true
   git add data/dailydb data/static 2>/dev/null || true
   if ! git diff --cached --quiet; then
-    git commit -m "东财数据仓库 $(date +%F)" >/dev/null 2>&1 && git push \
-      || { echo "[nas_pull] !! push 失败"; PUSH_RC=1; }
+    git commit -m "东财数据仓库 $(date +%F)" >/dev/null 2>&1 || true
+  fi
+  # 本地领先远端就推（本轮可能没有新改动，但上一次失败遗留的提交仍需补推）
+  if ! git merge-base --is-ancestor "HEAD" "origin/$BRANCH" 2>/dev/null; then
+    push_with_retry || { echo "[nas_pull] !! push 失败（已重试 3 轮）"; PUSH_RC=1; }
   fi
 fi
 
 # 4) 触发分析任务（无论拉取成败都触发，失败时 Actions 走降级）
 API="https://api.github.com/repos/$REPO/actions/workflows/daily.yml/dispatches"
 if [ -n "$GH_TOKEN" ]; then
-  curl -fsS -X POST \
-    -H "Authorization: Bearer $GH_TOKEN" \
-    -H "Accept: application/vnd.github+json" \
-    -H "Content-Type: application/json" \
-    "$API" -d "{\"ref\":\"$BRANCH\"}" \
-    && echo "[nas_pull] 已触发分析任务 dispatch" \
-    || echo "[nas_pull] dispatch 失败"
+  DISPATCH_OK=0
+  for i in 1 2 3; do
+    if curl -fsS -X POST \
+        -H "Authorization: Bearer $GH_TOKEN" \
+        -H "Accept: application/vnd.github+json" \
+        -H "Content-Type: application/json" \
+        "$API" -d "{\"ref\":\"$BRANCH\"}"; then
+      echo "[nas_pull] 已触发分析任务 dispatch"
+      DISPATCH_OK=1
+      break
+    fi
+    echo "[nas_pull] !! dispatch 第 $i 次失败，重试…"
+    sleep $((i * 8))
+  done
+  [ "$DISPATCH_OK" -eq 1 ] || echo "[nas_pull] dispatch 失败（数据已推送，watchdog 会补触发）"
 else
   echo "[nas_pull] 未设置 GH_TOKEN，跳过 dispatch（可改用已登录的 gh: gh workflow run daily-a-share-quant）"
 fi
