@@ -45,6 +45,8 @@ jobs:
           AI_MODEL: ${{ secrets.AI_MODEL }}
           # NVIDIA 平台托管第三方模型（minimax 等）排队/生成慢，默认 90s 会 Read timed out
           AI_TIMEOUT: '300'
+          # 推理/长思考模型输出预算：终审 prompt 最长，8192 会被思考吃光导致 content 为空
+          AI_MAX_TOKENS: '16384'
         run: |
           # 东财高峰会突发 502，抓全市场快照可能失败。这里整体重试：
           # 失败后等 90 秒再跑（风暴通常一两分钟就过），最多 3 次。
