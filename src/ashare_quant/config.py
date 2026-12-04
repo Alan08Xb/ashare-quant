@@ -179,6 +179,12 @@ class Config:
         self.ai_api_key: str = os.environ.get("AI_API_KEY", "")
         self.ai_model: str = os.environ.get("AI_MODEL", "gpt-4o-mini")
         self.ai_timeout: int = _env("AI_TIMEOUT", 90)
+        # 推理模型（deepseek-reasoner/nemotron-bolt 等）思考过程很长，max_tokens 太小
+        # 会被思考吃光导致 content 为空——给足输出预算（默认 8192，可调 AI_MAX_TOKENS）。
+        self.ai_max_tokens: int = _env("AI_MAX_TOKENS", 8192)
+        # content 为空时是否用 reasoning_content 兜底。默认否：思考过程不是可交付解读，
+        # 宁可报错提示；个别把正文放在思考字段的兼容服务可设 AI_USE_REASONING_CONTENT=1。
+        self.ai_use_reasoning: bool = _env("AI_USE_REASONING_CONTENT", False)
         # 多角色 AI（借鉴 TradingAgents 的“独立分析师→交易员辩论→风控→组合经理”结构）：
         # 开=多轮角色扮演生成更审慎的解读；关=单次总解读
         self.ai_multi_role: bool = _env("AI_MULTI_ROLE", True)

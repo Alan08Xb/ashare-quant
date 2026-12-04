@@ -53,7 +53,7 @@ def _call(cfg: Config, prompt: str) -> str:
         json={"model": cfg.ai_model,
               "messages": [{"role": "system", "content": _SYSTEM},
                            {"role": "user", "content": prompt}],
-              "temperature": 0.4, "max_tokens": 2000},
+              "temperature": 0.4, "max_tokens": cfg.ai_max_tokens},
         timeout=cfg.ai_timeout,
     )
     r.raise_for_status()
@@ -63,15 +63,25 @@ def _call(cfg: Config, prompt: str) -> str:
         msg = choice["message"]
     except (KeyError, IndexError, TypeError) as e:
         raise RuntimeError(f"响应结构异常: {e} | 响应前300字符: {json.dumps(data, ensure_ascii=False)[:300]}") from e
-    # 部分带思考的模型（deepseek-reasoner/v4 系等）content 可能为 null，
-    # 正文在 reasoning_content；max_tokens 截断时 content 也可能为空。
+    # 推理模型（deepseek-reasoner/nemotron-bolt 等）：思考过程在 reasoning_content，正文在 content。
+    # content 为 null 常见于 max_tokens 被思考吃光（finish_reason=length）——思考过程不能当解读交付，
+    # 默认直接报错并提示调大 AI_MAX_TOKENS；个别把正文放思考字段的服务可开 AI_USE_REASONING_CONTENT=1。
     content = msg.get("content")
     if content is None:
-        content = msg.get("reasoning_content") or ""
+        reason = choice.get("finish_reason")
+        if cfg.ai_use_reasoning and msg.get("reasoning_content"):
+            content = msg["reasoning_content"]
+        elif reason == "length" or msg.get("reasoning_content"):
+            raise RuntimeError(
+                f"模型只返回了思考过程、正文未生成（finish_reason={reason}，"
+                f"max_tokens={cfg.ai_max_tokens}）。调大 AI_MAX_TOKENS，"
+                f"或换非推理模型（如 deepseek-chat/gpt-4o-mini）。")
+        else:
+            raise RuntimeError(
+                f"模型返回空 content: finish_reason={reason}, "
+                f"message字段={list(msg)}, 响应前300字符: {json.dumps(data, ensure_ascii=False)[:300]}")
     if not content:
-        raise RuntimeError(
-            f"模型返回空内容: finish_reason={choice.get('finish_reason')}, "
-            f"message字段={list(msg)}, 响应前300字符: {json.dumps(data, ensure_ascii=False)[:300]}")
+        raise RuntimeError(f"模型返回空内容: finish_reason={choice.get('finish_reason')}, message字段={list(msg)}")
     return content.strip()
 
 
