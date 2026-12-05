@@ -32,7 +32,7 @@ class Config:
             os.environ.get("EXCLUDE_INDUSTRY_KW", "地产,房地产").split(",") if k.strip()]
 
         # ---- 选股 ----
-        self.top_n: int = _env("TOPN", 100)              # 输出前 N 名（默认 100：完整榜单）
+        self.top_n: int = _env("TOPN", 50)               # 输出前 N 名
         self.coarse_top: int = _env("COARSE_TOP", 100)   # 降级路径粗筛目标：东财失败时先粗筛 N 只，再 baostock 补齐基本面后精筛出 top_n
         self.size_neutral: bool = _env("SIZE_NEUTRAL", True)  # 市值中性化：在市值分位内去均值，消除大小盘偏差
         self.size_buckets: int = _env("SIZE_BUCKETS", 5) # 市值分位数量
@@ -67,12 +67,11 @@ class Config:
         self.print_factor_corr: bool = _env("PRINT_FACTOR_CORR", True)
 
         # ---- 深度校验（基本面/成长/技术面/雷区）----
-        # 2026-12 起产品形态：输出 TOP100 完整榜单，其中 TOP50 做深度分析（深检）。
-        # 深检 50 只的基金/筹码/形态加成只覆盖前 50；榜后 51-100 名无深检加成
-        # （score_adj 只含行业加成），属用户明确选择的分层。想恢复"深检全覆盖参与
-        # 选择"就把 DEEP_TOP 调到 ≥2×TOPN（旧版 2×top_n=100 即如此）。
-        # 深检并发 8 + 单只 5 请求，50 只几分钟内完成，可接受。
-        self.deep_top: int = _env("DEEP_TOP", 50)       # 深度分析范围（前 N 名做深度校验）
+        # 深检池 = 2×top_n（默认 100）：精调加成(行业/基金/筹码/形态)只在深检过的
+        # 股票上生效，若深检池与 top_n 等宽，加成只能“重排前 N”不能“换血”——
+        # 纯分第 60 名再好的加成也进不了前 50。扩到 2×top_n 让精调层参与选择。
+        # 深检并发 8 + 单只 5 请求，100 只 NAS 本地约几分钟，可接受。
+        self.deep_top: int = _env("DEEP_TOP", 100)      # 深检池宽度（前 N 名综合分做深度校验）
         # 深检整体熔断(秒)：东财限流时单只深检几分钟，50只逐只串行会磨数小时。
         # 并发后仍保留熔断兜底，防止东财长时间抽风时整轮卡死。默认 20 分钟。
         self.deep_deadline: int = _env("DEEP_DEADLINE", 1200)

@@ -253,8 +253,8 @@ def test_run_skips_repull_for_top_command(monkeypatch):
     assert calls["pull"] == 0                   # top 命令不重拉
 
 
-def test_apply_deep_adj_deep_narrower_than_top(tmp_path):
-    """TOP100 输出 + TOP50 深检（deep_top<top_n）：cand 全输出、深检缺行加成归 0、deep_disp 只含深检过的。"""
+def test_apply_deep_adj_deep_partial(tmp_path):
+    """深检部分失败/熔断时 deep 缺行（如深检 100 只只成功 N 只）：top 全输出、缺行加成归 0、deep_disp 只含深检过的。"""
     cfg = _cfg(str(tmp_path))
     cfg.top_n = 3
     cand = pd.DataFrame({
@@ -263,7 +263,7 @@ def test_apply_deep_adj_deep_narrower_than_top(tmp_path):
         "f_industry": [0.5, 0.0, 0.0],
     })
     deep = pd.DataFrame({
-        "code": ["600519", "300750"],           # 只深检了 2 只（对应 deep_top=2 < top_n=3）
+        "code": ["600519", "300750"],           # 只深检了 2 只（第 3 只缺 deep 行）
         "fund_bonus": [0.5, 0.0], "chip_adj": [0.4, -0.2], "pattern_adj": [0.3, 0.0],
     })
     top, deep_disp = apply_deep_adj(cand, deep, cfg)

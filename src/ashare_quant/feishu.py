@@ -242,9 +242,9 @@ def push_latest(cfg: Config) -> int:
 
     # 可选：GitHub Pages 报告地址。整段 URL 建议在 GitHub Secret/变量里配置，避免手贴被转义。
     page_url = os.environ.get("PAGE_URL", "").strip()
-    # 推送宽度（2026-12 起默认 100）：选股表推 TOP100；深检表对 top[:n] 里 code 有
-    # deep 记录的取行，深检只做前 50（DEEP_TOP=50）→ 自然得到"TOP100 榜单 + TOP50 深检明细"。
-    n = int(os.environ.get("FEISHU_TOP", "100"))
+    # 推送宽度（默认 50 = top_n）：选股表推 TOP50；深检表对 top[:n] 里 code 有 deep
+    # 记录的取行（DEEP_TOP=100 全覆盖，前 50 只全有）→ TOP50 榜单 + TOP50 深检明细。
+    n = int(os.environ.get("FEISHU_TOP", "50"))
 
     elements = build_card(top, meta, data.get("backtest", {}), deep, ai_text, page_url, n)
     return send_webhook(webhook, elements)
