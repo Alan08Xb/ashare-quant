@@ -32,10 +32,13 @@ def save_snapshot(df: pd.DataFrame, cfg: Config, day: str) -> str:
 
 
 # 深度校验信号存档列：用于回测“深检规则(筹码/形态/买点)的历史命中率”
+# score/score_adj/rank 由 apply_deep_adj 并入 deep_disp 后存档，供 deepbt 检验
+# “精调分 score_adj 的排序是否真比纯因子分 score 更有效”（最终榜单 vs 回测口径）。
 DEEP_COLS = [
     "code", "name", "buy", "stop", "ma20", "main_cost", "profit",
     "close_vs_cost", "conc90", "conc70", "peak_state", "chip_adj",
     "pattern_yearly", "pattern_platform", "pattern_adj", "rec", "badges",
+    "score", "score_adj", "rank",
 ]
 
 
@@ -71,12 +74,16 @@ def load_deep_history(cfg: Config) -> pd.DataFrame:
 
 
 def load_history(cfg: Config) -> pd.DataFrame:
-    """读回所有历史快照（含当日），拼接成一个长表。"""
+    """读回所有历史快照（含当日），拼接成一个长表。
+
+    deep_<day>.csv 是深检信号存档（列结构不同、无 price/score），不能混进回测
+    长表——否则 date.nunique() 虚增、n_cross 错、fwd 收益被 NaN 行污染。
+    """
     if not os.path.isdir(cfg.history_dir):
         return pd.DataFrame()
     frames = []
     for fn in sorted(os.listdir(cfg.history_dir)):
-        if fn.endswith(".csv"):
+        if fn.endswith(".csv") and not fn.startswith("deep_"):
             frames.append(pd.read_csv(os.path.join(cfg.history_dir, fn), dtype={"code": str}))
     if not frames:
         return pd.DataFrame()
@@ -89,4 +96,5 @@ def load_history(cfg: Config) -> pd.DataFrame:
 def list_available_days(cfg: Config) -> list[str]:
     if not os.path.isdir(cfg.history_dir):
         return []
-    return sorted(fn.replace(".csv", "") for fn in os.listdir(cfg.history_dir) if fn.endswith(".csv"))
+    return sorted(fn.replace(".csv", "") for fn in os.listdir(cfg.history_dir)
+                  if fn.endswith(".csv") and not fn.startswith("deep_"))

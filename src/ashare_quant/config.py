@@ -67,7 +67,11 @@ class Config:
         self.print_factor_corr: bool = _env("PRINT_FACTOR_CORR", True)
 
         # ---- 深度校验（基本面/成长/技术面/雷区）----
-        self.deep_top: int = _env("DEEP_TOP", 50)      # 对综合分前 N 名做深度校验
+        # 深检池 = 2×top_n（默认 100）：精调加成(行业/基金/筹码/形态)只在深检过的
+        # 股票上生效，若深检池与 top_n 等宽，加成只能“重排前 N”不能“换血”——
+        # 纯分第 60 名再好的加成也进不了前 50。扩到 2×top_n 让精调层参与选择。
+        # 深检并发 8 + 单只 5 请求，100 只 NAS 本地约几分钟，可接受。
+        self.deep_top: int = _env("DEEP_TOP", 100)      # 深检池宽度（前 N 名综合分做深度校验）
         # 深检整体熔断(秒)：东财限流时单只深检几分钟，50只逐只串行会磨数小时。
         # 并发后仍保留熔断兜底，防止东财长时间抽风时整轮卡死。默认 20 分钟。
         self.deep_deadline: int = _env("DEEP_DEADLINE", 1200)
@@ -86,13 +90,16 @@ class Config:
         self.cashflow_min: float = _env("CASHFLOW_MIN", 1.0)  # 经营现金/净利 及格线
         self.debt_max: float = _env("DEBT_MAX", 65.0)  # 资产负债率警戒(%)(银行/地产除外)
         self.goodwill_max: float = _env("GOODWILL_MAX", 0.20)  # 商誉/净资产 雷区阈值
+        # 注意：质押依赖 akshare（pyproject 未声明），未安装则 pledge 恒为 None，
+        # 该雷区在默认环境不生效（装了 akshare 才启用）。
         self.pledge_max: float = _env("PLEDGE_MAX", 0.3)       # 大股东质押率雷区阈值
 
         # ---- 历史60日真实波动率（低波动因子数据源）----
         self.vol_days: int = _env("VOL_DAYS", 60)      # 波动率回看天数
         self.vol_concurrency: int = _env("VOL_CONCURRENCY", 8)  # 并行抓取线程数
         # 全市场K线抓取整体熔断(秒)：东财 push2his 故障时单只超时×重试×全市场会卡数小时，
-        # 到点即用已抓到的部分继续，其余低波因子自动回退当日振幅代理（权重仅0.5）。
+        # 到点即用已抓到的部分继续。K线部分覆盖时缺失股票的低波因子归 0（中性，不引入
+        # 单日振幅噪声）；仅当 vol_map 全空才回退当日振幅代理（见 factors._raw_lowvol）。
         self.vol_kline_deadline: int = _env("VOL_KLINE_DEADLINE", 240)
         self.vol_annualize: float = _env("VOL_ANNUALIZE", 252.0)  # 年化因子
 
@@ -172,6 +179,12 @@ class Config:
         self.ai_api_key: str = os.environ.get("AI_API_KEY", "")
         self.ai_model: str = os.environ.get("AI_MODEL", "gpt-4o-mini")
         self.ai_timeout: int = _env("AI_TIMEOUT", 90)
+        # 推理模型（deepseek-reasoner/nemotron-bolt 等）思考过程很长，max_tokens 太小
+        # 会被思考吃光导致 content 为空——给足输出预算（默认 8192，可调 AI_MAX_TOKENS）。
+        self.ai_max_tokens: int = _env("AI_MAX_TOKENS", 8192)
+        # content 为空时是否用 reasoning_content 兜底。默认否：思考过程不是可交付解读，
+        # 宁可报错提示；个别把正文放在思考字段的兼容服务可设 AI_USE_REASONING_CONTENT=1。
+        self.ai_use_reasoning: bool = _env("AI_USE_REASONING_CONTENT", False)
         # 多角色 AI（借鉴 TradingAgents 的“独立分析师→交易员辩论→风控→组合经理”结构）：
         # 开=多轮角色扮演生成更审慎的解读；关=单次总解读
         self.ai_multi_role: bool = _env("AI_MULTI_ROLE", True)

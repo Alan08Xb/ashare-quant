@@ -23,3 +23,6 @@ holders_tmp.json
 probe.py
 _run*.log
 _backup*/
+
+# 敏感部署文档（含 PAT 占位符，不提交）
+deploy/

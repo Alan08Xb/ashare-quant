@@ -81,7 +81,13 @@ def _triangle(kdf: pd.DataFrame, bins: int) -> dict:
     c = kdf["close"].values.astype(float)
     h = kdf["high"].values.astype(float)
     l = kdf["low"].values.astype(float)
-    turn = np.nan_to_num(kdf["turnover"].values.astype(float), nan=0.0).clip(0, 100) / 100.0
+    turn_raw = kdf["turnover"].values.astype(float)
+    med = np.nanmedian(turn_raw)
+    if np.isnan(med):
+        return {}   # 全窗口无换手数据：筹码分布不可信（与旧“全跳过→全零”同结果）
+    # 缺失换手日用窗口内中位数插补而非跳过：跳过会丢失当日衰减与筹码叠加，
+    # 使早期缺换手数据的票成本线偏向近期。
+    turn = np.nan_to_num(turn_raw, nan=med).clip(0, 100) / 100.0
     n = len(kdf)
     lo, hi = l.min(), h.max()
     if n == 0 or not (hi > lo) or np.isnan(hi) or np.isnan(lo):
@@ -446,7 +452,11 @@ def buy_zone(k: pd.DataFrame, chip: dict) -> dict:
     if last < ma20:                     # 空头/跌破：以 20 日线为买点(等站上)
         buy, stop = float(ma20), float(ma20) * 0.95
     else:
-        buy, stop = float(support), float(support) * 0.95
+        ref = float(support)
+        # 支撑参考可能高于现价（急跌后 30 日成本线仍在头顶）：买点钳制到现价，
+        # 避免“建议买入价 > 现价”的怪异语义（高于现价时按现价等回踩再买）。
+        buy = ref if ref <= last else last
+        stop = buy * 0.95
     return {"buy": round(buy, 2), "stop": round(stop, 2),
             "ma20": round(float(ma20), 2) if pd.notna(ma20) else None,
             "cost_line": round(float(cost), 2) if pd.notna(cost) else None,
@@ -554,7 +564,7 @@ def _badges(d: dict, cfg: Config) -> tuple[list[str], str, bool]:
     if pd.notna(ar) and ar > 0.5:
         b.append(f"应收高⚠({ar:.0%})")
     pl = d.get("pledge")
-    if pl is not None:
+    if pd.notna(pl):   # NaN/None 都视为缺数不判定（与 cd_double 同一教训：缺失≠0）
         if pl > cfg.pledge_max:
             b.append(f"质押高⚠({pl:.0%})"); hard_risk = True
         else:

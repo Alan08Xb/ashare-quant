@@ -240,14 +240,17 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         print(f"      东财深检为空，改用 baostock 补深检（{cfg.deep_top} 只）…")
         deep = deep_check_from_baostock(cand.head(cfg.deep_top), cfg)
     print(f"      深度校验完成（{len(deep)} 只）")
-    # 深检信号单独存档：供日后对“深检规则(筹码/形态/买点)历史命中率”回测
-    if not deep.empty:
-        save_deep_snapshot(deep, cfg, day)
 
     # 深度加成 + 行业加成：合入精调分 score_adj，重新排名后再取 Top N。
     # score 保留为纯因子分（价值/质量/动量/低波动），归档回测口径一致、可归因；
     # score_adj = 纯因子分 + 行业政策加成(f_industry) + 基金/筹码/形态深检加成。
     top, deep_disp = apply_deep_adj(cand, deep, cfg)
+
+    # 深检信号单独存档（带 score/score_adj/rank）：供日后对“深检规则(筹码/形态/买点)
+    # 历史命中率”与“精调分排序是否真优于纯因子分”回测（deepbt）。
+    # 注意必须在 apply_deep_adj 之后存 deep_disp——deep_check 原始表没有 score_adj 列。
+    if not deep_disp.empty:
+        save_deep_snapshot(deep_disp, cfg, day)
 
     print("[5/6] 回测 + 生成报告...")
     bt = run_backtest(cfg)
@@ -370,13 +373,42 @@ def _deep_backtest(cfg: Config) -> None:
         if n:
             print(f"  {name:<22s}  n={n:3d}  平均{fwd}日 {mean:+.1%}  胜率 {hit:.0%}")
 
+    def _col_bool(name):
+        """历史 deep_*.csv 里取布尔列；旧快照缺列 → 全 False（不崩）。"""
+        if name in deep.columns:
+            return deep[name].fillna(False).astype(bool)
+        return pd.Series(False, index=deep.index)
+
+    def _col_num(name, default=0.0):
+        if name in deep.columns:
+            return pd.to_numeric(deep[name], errors="coerce")
+        return pd.Series(default, index=deep.index)
+
+    py, pp = _col_bool("pattern_yearly"), _col_bool("pattern_platform")
+    ca, c90 = _col_num("chip_adj"), _col_num("conc90", np.nan)
+
     _line("全量深检基线", deep[fwd].notna())
-    _line("  形态命中(回踩/平台)", deep.get("pattern_yearly", False).fillna(False) | deep.get("pattern_platform", False).fillna(False))
-    _line("  回踩年线", deep.get("pattern_yearly", False).fillna(False))
-    _line("  平台突破", deep.get("pattern_platform", False).fillna(False))
-    _line("  筹码集中(conc90<0.15)", (deep.get("conc90") < 0.15).fillna(False))
-    _line("  贴成本(主力浮盈小)", (deep.get("chip_adj", 0) >= 0.4))
-    _line("  追高风险(chip_adj<=-0.4)", (deep.get("chip_adj", 0) <= -0.4))
+    _line("  形态命中(回踩/平台)", py | pp)
+    _line("  回踩年线", py)
+    _line("  平台突破", pp)
+    _line("  筹码集中(conc90<0.15)", (c90 < 0.15).fillna(False))
+    _line("  贴成本(主力浮盈小)", ca >= 0.4)
+    _line("  追高风险(chip_adj<=-0.4)", ca <= -0.4)
+
+    # 精调分排序有效性（P1 修复）：score_adj 是否比纯因子分 score 对后 20 日收益更有预测力。
+    # 需要 deep_<day>.csv 带 score/score_adj 列（2026-12 后存档才有；旧快照自动跳过）。
+    if {"score", "score_adj"}.issubset(deep.columns):
+        sub = deep.dropna(subset=["score", "score_adj", fwd])
+        if len(sub) >= 30:
+            ic_adj = sub["score_adj"].corr(sub[fwd], method="spearman")
+            ic_pure = sub["score"].corr(sub[fwd], method="spearman")
+            rho = sub["score"].corr(sub["score_adj"], method="spearman")
+            print(f"\n精调分 vs 纯因子分（Top 深检样本 n={len(sub)}）：")
+            print(f"  score_adj RankIC {ic_adj:+.3f} vs score RankIC {ic_pure:+.3f}"
+                  f" | 两者秩相关 {rho:+.2f}")
+            print("  （score_adj IC 明显更高 → 深检加成在改善排序；更低 → 加成在帮倒忙）")
+        else:
+            print(f"\n精调分排序检验样本不足（n={len(sub)}<30），继续积累 deep_*.csv 后生效。")
     print("\n提示：样本量小(n<20)时胜率不稳定；持续 run 会逐步积累有效统计。")
 
 

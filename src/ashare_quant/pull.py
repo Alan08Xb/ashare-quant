@@ -23,7 +23,7 @@ from .backtest import run_backtest
 from .config import Config
 from .factors import annualized_vol, compute_factors
 from .fetch import fetch_pool_closes, fetch_snapshot
-from .history import save_snapshot
+from .history import save_deep_snapshot, save_snapshot
 from .staticdb import save_static
 from .universe import clean_universe, industry_stats
 from . import core
@@ -141,6 +141,11 @@ def pull(cfg: Config | None = None) -> int:
 
     # 7) 归档当日全市场一阶段因子表（NAS 本地 history 积累，供回测）
     save_snapshot(first_pass, cfg, day)
+    # 深检信号存档（NAS 本地 history 持久）：deepbt 回测深检规则历史命中率。
+    # 必须存 deep_disp（带 score/score_adj/rank）——deep_check 原始表没有精调分列。
+    # Actions 侧不存（临时机 history 每次重建，存了也白存）。
+    if not deep_disp.empty:
+        save_deep_snapshot(deep_disp, cfg, day)
 
     # 8) 回测（在 NAS 侧用本地积累的 history 计算）
     bt = run_backtest(cfg)

@@ -74,6 +74,53 @@ def test_apply_deep_adj_merges_and_ranks(tmp_path):
     assert top.iloc[1]["code"] == "000001"          # 缺深检 code 加成归 0，未崩
     assert set(top["code"]) == {"600519", "000001"}  # top_n=2
     assert len(deep_disp) == 1 and deep_disp.iloc[0]["code"] == "600519"
+    # deep_disp 并入精调分列（deepbt 检验 score_adj 排序有效性用）
+    assert deep_disp.iloc[0]["score_adj"] == pytest.approx(4.7)
+    assert deep_disp.iloc[0]["score"] == pytest.approx(3.0)
+    assert deep_disp.iloc[0]["rank"] == 1
+
+
+def test_apply_deep_adj_deep_disp_gets_score_cols(tmp_path):
+    """深检存档需要带 score/score_adj/rank——deep_check 原始表没有，apply_deep_adj 负责并入。"""
+    from ashare_quant.history import DEEP_COLS
+    assert {"score", "score_adj", "rank"}.issubset(DEEP_COLS)
+    cfg = _cfg(str(tmp_path))
+    cfg.top_n = 2
+    cand = pd.DataFrame({
+        "code": ["600519", "000001"],
+        "score": [3.0, 2.0],
+        "score_adj": [3.0, 2.0],
+        "rank": [1, 2],
+        "f_industry": [0.0, 0.0],
+    })
+    deep = pd.DataFrame({"code": ["600519"], "fund_bonus": [0.0],
+                         "chip_adj": [0.0], "pattern_adj": [0.0]})
+    _, deep_disp = apply_deep_adj(cand, deep, cfg)
+    assert deep_disp.iloc[0]["score"] == 3.0
+    assert deep_disp.iloc[0]["score_adj"] == 3.0
+    assert deep_disp.iloc[0]["rank"] == 1
+
+
+def test_load_history_excludes_deep_snapshots(tmp_path):
+    """deep_<day>.csv 是深检信号存档（无 price/score 列），不能混进回测长表——
+    否则 date.nunique() 虚增、fwd 收益被 NaN 行污染、list_available_days 把 deep 文件当交易日。"""
+    from ashare_quant.history import (list_available_days, load_history,
+                                      save_deep_snapshot, save_snapshot)
+    cfg = _cfg(str(tmp_path))
+    snap = pd.DataFrame({
+        "code": ["600519", "000001"], "name": ["贵州茅台", "平安银行"],
+        "price": [1500.0, 10.0], "score": [1.5, -0.2],
+    })
+    save_snapshot(snap, cfg, "20261201")
+    deep = pd.DataFrame({
+        "code": ["600519"], "name": ["贵州茅台"],
+        "price": [1500.0], "score": [1.5], "score_adj": [1.8], "rank": [1],
+    })
+    save_deep_snapshot(deep, cfg, "20261201")
+    h = load_history(cfg)
+    assert len(h) == 2                     # 只有快照行，deep 行不混入
+    assert h["date"].nunique() == 1        # days 不虚增
+    assert list_available_days(cfg) == ["20261201"]
 
 
 def test_deep_bs_one_builds_signals(monkeypatch):

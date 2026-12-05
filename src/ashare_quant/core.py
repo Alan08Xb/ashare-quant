@@ -102,6 +102,13 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
         # 只取 deep 里真实存在的 code：深检部分失败/熔断时 deep 缺行，直接 .loc 会 KeyError
         deep_codes = [c for c in top["code"].astype(str) if c in deep.index]
         deep_disp = deep.loc[deep_codes].reset_index() if deep_codes else deep
+        # 深检存档要带纯因子分/精调分/排名（deepbt 检验 score_adj 排序是否真比 score 有效）
+        if not deep_disp.empty:
+            for col in ("score", "score_adj", "rank"):
+                if col in cand.columns:
+                    lookup = {str(c): float(v) for c, v in
+                              zip(cand["code"].astype(str), cand[col]) if pd.notna(v)}
+                    deep_disp[col] = deep_disp["code"].astype(str).map(lookup)
     else:
         deep_disp = deep
     return top, deep_disp
