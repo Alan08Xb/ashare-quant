@@ -394,6 +394,8 @@ def _deep_backtest(cfg: Config) -> None:
     _line("  筹码集中(conc90<0.15)", (c90 < 0.15).fillna(False))
     _line("  贴成本(主力浮盈小)", ca >= 0.4)
     _line("  追高风险(chip_adj<=-0.4)", ca <= -0.4)
+    rcv = _col_num("roe_cv", np.nan)
+    _line(f"  ROE稳定(roe_cv<{cfg.roe_cv_max})", (rcv < cfg.roe_cv_max).fillna(False))
 
     # 精调分排序有效性（P1 修复）：score_adj 是否比纯因子分 score 对后 20 日收益更有预测力。
     # 需要 deep_<day>.csv 带 score/score_adj 列（2026-12 后存档才有；旧快照自动跳过）。
