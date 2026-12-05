@@ -4,10 +4,13 @@
 #   1) git pull 最新代码
 #   2) python -m ashare_quant pull  → 东财抓取 + 落库 data/dailydb/ + data/static/ + data/history(本地)
 #   3) 拉取成功 → 提交推送 data/dailydb + data/static
-#   4) pull+push 都成功 → workflow_dispatch 触发 GitHub Actions 分析；任一失败则不触发，等重试
+#   4) pull+push 都成功 → workflow_dispatch 触发 GitHub Actions 分析
+#      DISPATCH_ONLY=1 时跳过 1~3，只做第 4 步（供 nas_cron.sh 重试全失败后补触发降级分析）
 # 依赖：NAS 上已装 python3 + 本项目 venv + git；有 workflow 权限的 GH_TOKEN。
 # 用法：REPO_DIR=<路径> GH_TOKEN=<token> bash scripts/nas_pull.sh
-#       PUSH_ONLY=1 只补推本地已有数据（跳过拉取，用于 push 失败后的快速重试）
+#       PUSH_ONLY=1     只补推本地已有数据（跳过拉取，用于 push 失败后的快速重试）
+#       DISPATCH_ONLY=1 只触发分析任务（跳过拉取/推送）
+# 退出码：0=库已更新/已触发；2=拉取失败；4=拉取成功但 push 失败；5=DISPATCH_ONLY 下 dispatch 失败
 # =====================================================================
 set -uo pipefail
 
@@ -17,16 +20,20 @@ REPO="${REPO_OWNER:-Alan08Xb}/ashare-quant"
 BRANCH="${BRANCH:-main}"
 GH_TOKEN="${GH_TOKEN:-}"        # 需要 workflow 权限的 PAT（Settings→Developer settings→PAT，勾选 workflow）
 PUSH_ONLY="${PUSH_ONLY:-0}"     # 1 = 数据已拉到本地，只补推，不再重抓
+DISPATCH_ONLY="${DISPATCH_ONLY:-0}"  # 1 = 只触发分析，不碰拉取/推送
+DISPATCH_URL="${DISPATCH_URL:-https://api.github.com/repos/$REPO/actions/workflows/daily.yml/dispatches}"
 GIT_HTTP=(-c http.version=HTTP/1.1)   # 经本地 CONNECT 代理时 HTTP/2 更易被 RST
 
-if [ "$PUSH_ONLY" -eq 1 ]; then
+if [ "$DISPATCH_ONLY" -eq 1 ]; then
+  echo "[nas_pull] $(date '+%F %T %Z') start (DISPATCH_ONLY)"
+elif [ "$PUSH_ONLY" -eq 1 ]; then
   echo "[nas_pull] $(date '+%F %T %Z') start (PUSH_ONLY)"
 else
   echo "[nas_pull] $(date '+%F %T %Z') start"
 fi
 cd "$REPO_DIR" || { echo "仓库目录不存在: $REPO_DIR"; exit 1; }
 
-if [ "$PUSH_ONLY" -eq 1 ]; then
+if [ "$DISPATCH_ONLY" -eq 1 ] || [ "$PUSH_ONLY" -eq 1 ]; then
   PULL_RC=0
 else
   # 1) 同步代码
@@ -71,7 +78,7 @@ push_with_retry() {
 }
 
 # 3) 拉取成功 → 提交推送仓库（data/history 已 gitignored，只在本地积累回测，不提交）
-if [ "$PULL_RC" -eq 0 ]; then
+if [ "$DISPATCH_ONLY" -eq 0 ] && [ "$PULL_RC" -eq 0 ]; then
   git config user.name "nas-pull[bot]" >/dev/null 2>&1
   git config user.email "nas@localhost" >/dev/null 2>&1
   git "${GIT_HTTP[@]}" fetch origin "$BRANCH" >/dev/null 2>&1 || true
@@ -88,18 +95,19 @@ if [ "$PULL_RC" -eq 0 ]; then
   fi
 fi
 
-# 4) 只有「pull 成功且 push 成功」才触发分析：数据没到远端时 trigger 只会让 Actions 跑降级分析，
-#    属于噪音。push 失败的重试由外层 nas_cron.sh / 下一次运行继续，这里一律不触发。
-if [ "$PULL_RC" -ne 0 ] || [ "${PUSH_RC:-0}" -ne 0 ]; then
-  echo "[nas_pull] 跳过 dispatch：pull_rc=$PULL_RC push_rc=${PUSH_RC:-0}（等重试成功后再触发）"
+# 4) 正常路径只有「pull 成功且 push 成功」才触发分析：失败时由外层 nas_cron.sh
+#    在重试链走完后补一次降级 dispatch，避免每轮重试都刷一遍 Actions。
+#    DISPATCH_ONLY=1 跳过上面的拉取/推送，直接走这里。
+if [ "$DISPATCH_ONLY" -eq 0 ] && { [ "$PULL_RC" -ne 0 ] || [ "${PUSH_RC:-0}" -ne 0 ]; }; then
+  echo "[nas_pull] 跳过 dispatch：pull_rc=$PULL_RC push_rc=${PUSH_RC:-0}（等外层重试/降级触发）"
   echo "[nas_pull] done, pull_rc=$PULL_RC push_rc=${PUSH_RC:-0}"
   if [ "$PULL_RC" -eq 0 ]; then exit 4; fi
   exit "$PULL_RC"
 fi
 
-API="https://api.github.com/repos/$REPO/actions/workflows/daily.yml/dispatches"
+API="$DISPATCH_URL"
+DISPATCH_OK=0
 if [ -n "$GH_TOKEN" ]; then
-  DISPATCH_OK=0
   for i in 1 2 3; do
     if curl -fsS -X POST \
         -H "Authorization: Bearer $GH_TOKEN" \
@@ -122,4 +130,7 @@ echo "[nas_pull] done, pull_rc=$PULL_RC push_rc=${PUSH_RC:-0}"
 if [ "$PULL_RC" -eq 0 ] && [ "${PUSH_RC:-0}" -ne 0 ]; then
   exit 4   # 数据拉到本地但没推上去 = 分析任务拿不到当日数据，必须当失败告警
 fi
-exit "$PULL_RC"   # 0=库已更新；2=拉取失败(分析侧已降级)
+if [ "$DISPATCH_ONLY" -eq 1 ] && [ "$DISPATCH_OK" -ne 1 ]; then
+  exit 5   # 降级 dispatch 没发出去，外层要把它当失败记下来
+fi
+exit "$PULL_RC"   # 0=库已更新；2=拉取失败
