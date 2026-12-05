@@ -1,7 +1,7 @@
 """东财拉取任务：在 NAS（本地 IP，东财不封）每日 10:00 交易日运行。
 
 把"脆弱的东财抓取 + 深检"从分析流程里剥离成独立任务：
-  1. 东财快照（429/5xx 时停 5 分钟重试，最多 pull_retry_times 次）→ 清洗 → 打分
+  1. 东财快照（429/5xx 时停 pull_retry_interval 秒重试，最多 pull_retry_times 次：默认 4×200s）→ 清洗 → 打分
   2. 归档全市场一阶段因子表到本地 history（回测口径与积累，在 NAS 侧）
   3. 定 Top → 东财深检（K线/F10/股东）→ 精调分 score_adj 重新排名
   4. 全量落盘 data/dailydb/<date>/（快照/top/deep/meta/backtest/manifest=success）
