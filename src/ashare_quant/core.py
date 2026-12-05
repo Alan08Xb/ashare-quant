@@ -24,14 +24,20 @@ def eastmoney_alive(cfg: Config) -> bool:
         return False
 
 
-def deep_with_retry(candidates: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+def deep_with_retry(candidates: pd.DataFrame, cfg: Config,
+                    retry_interval: int | None = None,
+                    retry_times: int | None = None) -> pd.DataFrame:
     """深度校验，失败/为空时自动重试补深检。
 
     东财 K线/F10 故障时 deep_check 会熔断返回空表——但那是单次调度，东财几分钟后恢复
     也不会回头补，导致当日深检永久缺失。这里在深检为空时按 interval×times 等待重试：
     每次先探活东财，恢复才重跑 deep_check（避免东财持续挂时整轮 600s 白跑）。
+    retry_interval/retry_times 可覆盖 cfg（Actions 保险重拉 fast 模式用快速参数）。
     """
     import time
+
+    ri = cfg.deep_retry_interval if retry_interval is None else retry_interval
+    rt = cfg.deep_retry_times if retry_times is None else retry_times
 
     def _run_once() -> pd.DataFrame:
         try:
@@ -42,14 +48,14 @@ def deep_with_retry(candidates: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             return pd.DataFrame()
 
     deep = _run_once()
-    if not deep.empty or cfg.deep_retry_times <= 0:
+    if not deep.empty or rt <= 0:
         return deep
 
-    print(f"      深检为空（东财接口故障），每 {cfg.deep_retry_interval}s 重试 "
-          f"{cfg.deep_retry_times} 次探活补深检…", file=sys.stderr)
-    for i in range(cfg.deep_retry_times):
-        time.sleep(cfg.deep_retry_interval)
-        print(f"      → 重试 {i+1}/{cfg.deep_retry_times}：探活东财…")
+    print(f"      深检为空（东财接口故障），每 {ri}s 重试 "
+          f"{rt} 次探活补深检…", file=sys.stderr)
+    for i in range(rt):
+        time.sleep(ri)
+        print(f"      → 重试 {i+1}/{rt}：探活东财…")
         if not eastmoney_alive(cfg):
             print(f"         东财仍不可用，继续等待。")
             continue
@@ -59,7 +65,7 @@ def deep_with_retry(candidates: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             print(f"         深检补成功（{len(deep)} 只）")
             break
     if deep.empty:
-        print(f"      深检重试 {cfg.deep_retry_times} 次后仍失败，本日仅输出 Top 榜单"
+        print(f"      深检重试 {rt} 次后仍失败，本日仅输出 Top 榜单"
               f"（无深度信号），东财恢复后次日自动正常。", file=sys.stderr)
     return deep
 

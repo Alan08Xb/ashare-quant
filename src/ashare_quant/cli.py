@@ -42,10 +42,28 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
 
     # ===== 当日数据仓库优先 =====
     # 东财拉取任务(NAS)已在 10:00 落库当日东财数据 → 100% 从库拉取，纯本地、零网络、秒级。
-    # 库不新鲜(拉取失败/非交易日) → 走下方现有降级路径(新浪+baostock)。
+    # 库不新鲜(拉取失败/非交易日) → 先给东财第二次机会（保险重拉），仍失败走降级路径。
     if dailydb.is_fresh(cfg, day):
         print(f"[run] 当日数据仓库已更新（data/dailydb/{day}/），100% 从静态库拉取…")
         return _run_from_db(day, cfg, print_top_only)
+
+    # 保险重拉（2026-12）：收到 dispatch 但当日东财数据没落库（NAS 拉取失败/监控补触发），
+    # 在 Actions 上再拉一次东财。NAS 失败不一定等于东财挂了——可能只是 NAS 侧网络/临时
+    # 风暴，Actions 另一条链路常能成功。成功 → 100% 东财数据（最理想，按现流程从库渲染）；
+    # 失败 → 原降级路径（新浪+baostock）。fast 模式快照重试 1×45s、深检重试 1×60s：
+    # 东财对机房 IP 屏蔽时 ~2 分钟判死，不白等 NAS 的 25 分钟重试预算。
+    if not print_top_only:
+        print("[run] 当日东财数据未收到，尝试在 Actions 上重新拉取一次东财（保险）…")
+        try:
+            rc = pull.pull(cfg, fast=True)
+            if rc == 0:
+                print("[run] ✅ 重新拉取东财成功，按现流程从库渲染（东财数据优先）…")
+                return _run_from_db(day, cfg, print_top_only)
+            print("[run] 重新拉取东财未成功，按现流程走降级路径（新浪+baostock）…",
+                  file=sys.stderr)
+        except Exception as e:
+            print(f"[run] !! 重新拉取东财异常（{type(e).__name__}: {e}），"
+                  f"按现流程走降级路径…", file=sys.stderr)
 
     print(f"[1/6] 抓取全市场快照（{dt.datetime.now().strftime('%H:%M:%S')}）...")
     snap, source = fetch_market_snapshot(cfg.market_fs(), cfg.snapshot_fields())

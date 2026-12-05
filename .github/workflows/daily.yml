@@ -32,8 +32,8 @@ jobs:
 
       - name: 运行选股（生成报告供推送，结果不提交到仓库）
         env:
-          TOPN: '50'            # 输出 Top 50
-          DEEP_TOP: '100'       # 深检池宽度 = 2×TOPN：让精调加成参与选择而非只重排
+          TOPN: '100'            # 输出 Top 100 完整榜单
+          DEEP_TOP: '50'         # 深度分析前 50（深检；基金/筹码/形态加成只覆盖前 50，榜后 51-100 无深检）
           MIN_AMOUNT: '50000000' # 成交额下限 5000 万
           # —— 可选：AI 解读。AI_API_KEY / AI_BASE_URL / AI_MODEL 都放在
           #    仓库 Settings→Secrets and variables→Actions→Secrets 里；
@@ -93,4 +93,5 @@ jobs:
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           PAGE_URL: ${{ vars.PAGE_URL }}
+          FEISHU_TOP: '100'     # 卡片推送：TOP100 选股榜 + TOP50 深检明细（DEEP_TOP=50）
         run: python -m ashare_quant feishu
