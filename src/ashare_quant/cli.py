@@ -33,7 +33,7 @@ from .fetch import fetch_kline, fetch_kline_close, fetch_market_snapshot, fetch_
 from .history import list_available_days, load_deep_history, load_history, save_deep_snapshot, save_snapshot
 from .report import write_reports
 from .staticdb import load_static, merge_static, save_static
-from .universe import clean_universe, industry_stats
+from .universe import clean_universe, industry_stats, listing_days
 
 
 def _run(print_top_only: bool = False) -> pd.DataFrame:
@@ -191,11 +191,14 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
                             added += 1
                 print(f"      动量兜底: 东财K线覆盖 {cov0}/{len(coarse)}, "
                       f"baostock 补 {added} 只", file=sys.stderr)
-            # 次新复核：新浪无上市日，用 baostock 上市日回填后排除不足 N 天的
+            # 次新复核：新浪无上市日，用 baostock 上市日回填后排除不足 N 天的。
+            # 注意 baostock 的 ipoDate 是 "2001-08-27"（带横线）——不能 to_numeric 后整数
+            # 相减：横线日期全变 NaN → 次新过滤静默失效；且整数相减跨月/跨年虚增天数
+            # （20261205-20261128=77 天），与 universe.py 修过的 days_listed 同款坑。
+            # 复用 universe.listing_days：统一按真实自然日差过滤，兼容两种日期格式。
             if "ipo_date" in fund.columns:
                 coarse["ipo_date"] = coarse["code"].astype(str).map(fund["ipo_date"])
-                ipo = pd.to_numeric(coarse["ipo_date"], errors="coerce")
-                days = int(dt.date.today().strftime("%Y%m%d")) - ipo
+                days = listing_days(coarse["ipo_date"])
                 coarse = coarse[days.isna() | (days >= cfg.min_listing_days)]
         except Exception as e:
             print(f"      !! baostock 补齐失败（{type(e).__name__}: {e}），"

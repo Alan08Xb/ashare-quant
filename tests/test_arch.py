@@ -25,6 +25,26 @@ def _cfg(tmp) -> Config:
     return cfg
 
 
+def test_listing_days_baostock_dashed_and_numeric(tmp_path):
+    """次新复核必须兼容 baostock '2001-08-27'（横线）与东财 20261128（数字）两种格式，
+    并按真实自然日差过滤（跨月/跨年整数相减会虚增天数，导致次新过滤失效）。"""
+    import datetime as dt
+    from ashare_quant.universe import listing_days
+    today = dt.date.today()
+    # 90 天前上市（放行）+ 15 天前上市（拦截）+ NaN（缺数据，放行）
+    old = (today - dt.timedelta(days=90)).strftime("%Y-%m-%d")
+    recent = (today - dt.timedelta(days=15)).strftime("%Y-%m-%d")
+    # 数字格式：8 天前上市（拦截）——今天 20261205-20261128=77 天，整数相减会虚增成放行
+    eight_ago = (today - dt.timedelta(days=8)).strftime("%Y%m%d")
+    s = pd.Series([old, recent, None, eight_ago])
+    days = listing_days(s)
+    keep = days.isna() | (days >= 60)
+    assert keep.tolist() == [True, False, True, False]
+    # 同一自然日上市 → 0 天（整数相减旧逻辑得到 0 天但跨月跨年会虚增）
+    d_int = listing_days(pd.Series([int(today.strftime("%Y%m%d"))]))
+    assert d_int.iloc[0] == 0
+
+
 def test_dailydb_roundtrip_fresh(tmp_path):
     cfg = _cfg(str(tmp_path))
     day = dt.date.today().strftime("%Y%m%d")
