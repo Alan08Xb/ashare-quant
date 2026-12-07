@@ -320,6 +320,14 @@ def fundamental(code: str, cfg: Config) -> dict:
         roe_vals = ann["ROEJQ"].dropna().tail(3).tolist()
         roe_n = int(sum(1 for v in roe_vals if v >= cfg.roe_min)) if roe_vals else 0
         roe_years = len(roe_vals)
+        # ROE 稳定性：最近最多 4 个年报的变异系数(标准差/均值)，越小越稳定。
+        # 只做信号徽章/AI 素材，不改分——能否进排序由 deepbt 回测验证后再定。
+        roe_all = ann["ROEJQ"].dropna().tail(4).tolist()
+        if len(roe_all) >= 3:
+            _m = float(np.mean(roe_all))
+            roe_cv = (float(np.std(roe_all)) / abs(_m)) if abs(_m) > 1e-9 else np.nan
+        else:
+            roe_cv = np.nan
         ann_latest = ann.iloc[-1] if not ann.empty else latest
         eps, cf = ann_latest.get("EPSJB", np.nan), ann_latest.get("MGJYXJJE", np.nan)
         cash_ratio = (cf / eps) if (pd.notna(eps) and pd.notna(cf) and eps > 0) else np.nan
@@ -327,6 +335,7 @@ def fundamental(code: str, cfg: Config) -> dict:
             "ok": True,
             "roe_n": roe_n, "roe_years": roe_years,
             "roe_recent": float(ann_latest["ROEJQ"]) if pd.notna(ann_latest.get("ROEJQ")) else np.nan,
+            "roe_cv": roe_cv,            # 最近4年报ROE变异系数（稳定性素材，不改分）
             "roe_w": roe_w,                # 三期加权 ROE
             "cash_ratio": cash_ratio,
             "cash_ratio_w": cf_w,          # 三期加权 经营现金/净利
@@ -536,6 +545,10 @@ def _badges(d: dict, cfg: Config) -> tuple[list[str], str, bool]:
     if d.get("fund_ok"):
         roe_n, roe_years = d.get("roe_n", 0), d.get("roe_years", 0)
         b.append(f"ROE≥{cfg.roe_min:.0f}%：{roe_n}/{roe_years}年")
+        # ROE 稳定性徽章：≥3 个年报且变异系数 ≤ 阈值（只提示，不改分）
+        cv = d.get("roe_cv")
+        if roe_years >= 3 and cv is not None and cv == cv and cv <= cfg.roe_cv_max:
+            b.append("ROE稳定✓")
         cr = d.get("cash_ratio")
         if pd.notna(cr):
             b.append("现金流" + ("✓" if cr >= cfg.cashflow_min else "✗" + f"({cr:.2f})"))

@@ -87,6 +87,9 @@ class Config:
         self.deep_retry_interval: int = _env("DEEP_RETRY_INTERVAL", 300)
         self.deep_retry_times: int = _env("DEEP_RETRY_TIMES", 3)
         self.roe_min: float = _env("ROE_MIN", 15.0)    # 连续3年ROE及格线(%)
+        # ROE 稳定性：最近 4 个年报 ROE 的变异系数(标准差/均值) ≤ 此值 → "ROE稳定✓"。
+        # 只做信号/解读素材，不改分（是否该进排序由 deepbt 回测验证后再定）。
+        self.roe_cv_max: float = _env("ROE_CV_MAX", 0.35)
         self.cashflow_min: float = _env("CASHFLOW_MIN", 1.0)  # 经营现金/净利 及格线
         self.debt_max: float = _env("DEBT_MAX", 65.0)  # 资产负债率警戒(%)(银行/地产除外)
         self.goodwill_max: float = _env("GOODWILL_MAX", 0.20)  # 商誉/净资产 雷区阈值
@@ -188,6 +191,11 @@ class Config:
         # 多角色 AI（借鉴 TradingAgents 的“独立分析师→交易员辩论→风控→组合经理”结构）：
         # 开=多轮角色扮演生成更审慎的解读；关=单次总解读
         self.ai_multi_role: bool = _env("AI_MULTI_ROLE", True)
+        # AI 解读覆盖的股票数：0=全部 top（默认）。限制数量可压输入 token 与注意力稀释。
+        self.ai_cover: int = _env("AI_COVER", 0)
+        # AI 分层解读：前 N 只输出"估值行 + 深度数字行"两行（重点标的），其余只输出一行速览。
+        # 数据全喂 50 只会稀释模型对每只的关注，重点标的给足数字、其余归类即可。
+        self.ai_deep_top: int = _env("AI_DEEP_TOP", 10)
 
         # ---- 回测 / 历史 ----
         self.history_dir: str = os.path.join(".", "data", "history")

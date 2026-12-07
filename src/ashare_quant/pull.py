@@ -52,10 +52,17 @@ def _mark_failed_unless_success(cfg, day, source="eastmoney") -> None:
     dailydb.mark_status(cfg, day, "failed", source, {}, "")
 
 
-def _eastmoney_snapshot(cfg: Config) -> pd.DataFrame:
-    """东财全市场快照，带 429/5xx 重试（interval×times 兜底）。失败抛最后异常。"""
+def _eastmoney_snapshot(cfg: Config, retry_times: int | None = None,
+                        retry_interval: int | None = None) -> pd.DataFrame:
+    """东财全市场快照，带 429/5xx 重试（interval×times 兜底）。失败抛最后异常。
+
+    retry_times/retry_interval 可覆盖 cfg——Actions 保险重拉（fast）用快速参数
+    （1×45s），东财对机房 IP 屏蔽时 ~2 分钟判死，不白等 NAS 的 25 分钟预算。
+    """
     import time
-    for attempt in range(cfg.pull_retry_times + 1):
+    rt = cfg.pull_retry_times if retry_times is None else retry_times
+    iv = cfg.pull_retry_interval if retry_interval is None else retry_interval
+    for attempt in range(rt + 1):
         try:
             snap = fetch_snapshot(cfg.market_fs(), cfg.snapshot_fields())
             if snap.empty:
@@ -64,30 +71,37 @@ def _eastmoney_snapshot(cfg: Config) -> pd.DataFrame:
         except Exception as e:
             if not _retryable(e):
                 raise                     # 永久错误（参数/字段错等）：立即失败，不重试
-            if attempt >= cfg.pull_retry_times:
+            if attempt >= rt:
                 raise
             # 429/5xx（东财主动限流）：等 interval 秒，别连续打；
             # 无 HTTP 响应的连接重置是本地网络的瞬时抖动，换镜像快试即可，
             # 没必要干等 5 分钟（那样 5 次重试全落在同一个坏窗口里）。
             has_resp = getattr(e, "response", None) is not None
-            wait = cfg.pull_retry_interval if has_resp else min(cfg.pull_retry_interval, 45)
+            wait = iv if has_resp else min(iv, 45)
             print(f"      !! 东财快照第 {attempt+1} 次失败（{type(e).__name__}: {e}），"
                   f"等 {wait}s 重试…", file=sys.stderr)
             time.sleep(wait)
     raise RuntimeError("unreachable")
 
 
-def pull(cfg: Config | None = None) -> int:
-    """东财拉取任务主入口。返回退出码：0=成功落库；2=拉取失败(分析侧将降级)。"""
+def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
+    """东财拉取任务主入口。返回退出码：0=成功落库；2=拉取失败(分析侧将降级)。
+
+    fast=True：保险重拉模式——GitHub Actions 收到 dispatch 但当日东财数据未落库时，
+    在 Actions 上给东财第二次机会。快照重试收紧为 1×45s、深检重试收紧为 1×60s，
+    东财不通快速判死（~2 分钟）走降级；成功则完整拉取落库，分析侧 100% 用东财。
+    """
     import time
     cfg = cfg or Config()
     day = dt.date.today().strftime("%Y%m%d")
     t0 = time.time()
     print(f"[pull] 东财拉取任务开始（{day}）…")
 
-    # 1) 东财快照（带 429/5xx 重试）
+    # 1) 东财快照（带 429/5xx 重试；fast 保险模式用收紧的快速参数）
     try:
-        snap = _eastmoney_snapshot(cfg)
+        snap = _eastmoney_snapshot(cfg,
+                                   retry_times=(1 if fast else None),
+                                   retry_interval=(45 if fast else None))
     except Exception as e:
         print(f"[pull] !! 东财快照 {cfg.pull_retry_times} 次重试后仍失败"
               f"（{type(e).__name__}: {e}）。今日数据仓库标记 failed，"
@@ -128,9 +142,11 @@ def pull(cfg: Config | None = None) -> int:
     first_pass = compute_factors(uni, cfg, vol_map)
     cand = first_pass.sort_values("rank").head(max(cfg.top_n, cfg.deep_top))
 
-    # 6) 东财深检 Top（本地 IP，可连东财；失败自动重试补深检）
+    # 6) 东财深检 Top（本地 IP，可连东财；失败自动重试补深检；fast 模式收紧重试等待）
     print(f"[pull] 深检 Top {cfg.deep_top}…")
-    deep = core.deep_with_retry(cand.head(cfg.deep_top), cfg)
+    deep = core.deep_with_retry(cand.head(cfg.deep_top), cfg,
+                                retry_interval=(60 if fast else None),
+                                retry_times=(1 if fast else None))
     if deep.empty:
         # 东财深检失败 → baostock 兜底，保证当日数据仓库的 deep 尽量非空（分析侧 100% 从库拉取）
         print(f"      [pull] 东财深检为空，改用 baostock 补深检（{cfg.deep_top} 只）…")

@@ -25,6 +25,26 @@ def _cfg(tmp) -> Config:
     return cfg
 
 
+def test_listing_days_baostock_dashed_and_numeric(tmp_path):
+    """次新复核必须兼容 baostock '2001-08-27'（横线）与东财 20261128（数字）两种格式，
+    并按真实自然日差过滤（跨月/跨年整数相减会虚增天数，导致次新过滤失效）。"""
+    import datetime as dt
+    from ashare_quant.universe import listing_days
+    today = dt.date.today()
+    # 90 天前上市（放行）+ 15 天前上市（拦截）+ NaN（缺数据，放行）
+    old = (today - dt.timedelta(days=90)).strftime("%Y-%m-%d")
+    recent = (today - dt.timedelta(days=15)).strftime("%Y-%m-%d")
+    # 数字格式：8 天前上市（拦截）——今天 20261205-20261128=77 天，整数相减会虚增成放行
+    eight_ago = (today - dt.timedelta(days=8)).strftime("%Y%m%d")
+    s = pd.Series([old, recent, None, eight_ago])
+    days = listing_days(s)
+    keep = days.isna() | (days >= 60)
+    assert keep.tolist() == [True, False, True, False]
+    # 同一自然日上市 → 0 天（整数相减旧逻辑得到 0 天但跨月跨年会虚增）
+    d_int = listing_days(pd.Series([int(today.strftime("%Y%m%d"))]))
+    assert d_int.iloc[0] == 0
+
+
 def test_dailydb_roundtrip_fresh(tmp_path):
     cfg = _cfg(str(tmp_path))
     day = dt.date.today().strftime("%Y%m%d")
@@ -202,3 +222,76 @@ def test_run_from_db_deep_fill_when_empty(tmp_path, monkeypatch):
     monkeypatch.setattr("ashare_quant.cli.deep_check_from_baostock", lambda c, cfg2: fake_deep)
     out = cli._run_from_db(day, cfg, print_top_only=True)
     assert list(out["code"]) == ["600519", "000498"]       # print_top_only 只打印，不崩
+
+
+def test_run_repulls_eastmoney_when_not_fresh(monkeypatch):
+    """dispatch 但当日东财数据未落库 → 先 fast 重拉东财，成功则按现流程从库渲染。"""
+    from ashare_quant import cli
+    calls = {}
+    monkeypatch.setattr("ashare_quant.cli.dailydb.is_fresh", lambda cfg, day: False)
+    monkeypatch.setattr("ashare_quant.cli.pull.pull",
+                        lambda cfg, **kw: calls.update(kw) or 0)
+    fake_top = pd.DataFrame({"code": ["600519"], "rank": [1]})
+    monkeypatch.setattr("ashare_quant.cli._run_from_db",
+                        lambda day, cfg, print_top_only: fake_top)
+    out = cli._run(print_top_only=False)
+    assert calls.get("fast") is True            # 保险重拉必须是 fast 模式（快速判死）
+    assert list(out["code"]) == ["600519"]      # 重拉成功 → _run_from_db 渲染
+
+
+def test_run_repull_failure_falls_to_degraded(monkeypatch):
+    """重拉东财失败（rc!=0）→ 不调用 _run_from_db，按现流程走降级路径（新浪）。"""
+    from ashare_quant import cli
+    calls = {"pull": 0, "db": 0}
+    monkeypatch.setattr("ashare_quant.cli.dailydb.is_fresh", lambda cfg, day: False)
+    monkeypatch.setattr("ashare_quant.cli.pull.pull",
+                        lambda cfg, **kw: calls.update(pull=calls["pull"] + 1) or 2)
+    monkeypatch.setattr("ashare_quant.cli._run_from_db",
+                        lambda day, cfg, print_top_only: calls.update(db=calls["db"] + 1))
+    # 降级路径第一步抓快照——让它抛，run 应直接向上抛而非假成功
+    def _boom(*a, **k):
+        raise RuntimeError("网络断开")
+    monkeypatch.setattr("ashare_quant.cli.fetch_market_snapshot", _boom)
+    with pytest.raises(RuntimeError, match="网络断开"):
+        cli._run(print_top_only=False)
+    assert calls["pull"] == 1                   # 只重拉一次（fast）
+    assert calls["db"] == 0                     # 重拉失败绝不走 _run_from_db
+
+
+def test_run_skips_repull_for_top_command(monkeypatch):
+    """top 命令（print_top_only）是轻量调试：不触发东财重拉，直接降级路径。"""
+    from ashare_quant import cli
+    calls = {"pull": 0}
+    monkeypatch.setattr("ashare_quant.cli.dailydb.is_fresh", lambda cfg, day: False)
+    monkeypatch.setattr("ashare_quant.cli.pull.pull",
+                        lambda cfg, **kw: calls.update(pull=calls["pull"] + 1) or 0)
+    monkeypatch.setattr("ashare_quant.cli.fetch_market_snapshot",
+                        lambda fs, fields: (pd.DataFrame(), "sina"))
+    with pytest.raises(SystemExit) as ei:
+        cli._run(print_top_only=True)
+    assert ei.value.code == 2                   # 快照空 → 按原逻辑退出
+    assert calls["pull"] == 0                   # top 命令不重拉
+
+
+def test_apply_deep_adj_deep_partial(tmp_path):
+    """深检部分失败/熔断时 deep 缺行（如深检 100 只只成功 N 只）：top 全输出、缺行加成归 0、deep_disp 只含深检过的。"""
+    cfg = _cfg(str(tmp_path))
+    cfg.top_n = 3
+    cand = pd.DataFrame({
+        "code": ["600519", "000001", "300750"],
+        "score": [3.0, 2.0, 1.0],
+        "f_industry": [0.5, 0.0, 0.0],
+    })
+    deep = pd.DataFrame({
+        "code": ["600519", "300750"],           # 只深检了 2 只（第 3 只缺 deep 行）
+        "fund_bonus": [0.5, 0.0], "chip_adj": [0.4, -0.2], "pattern_adj": [0.3, 0.0],
+    })
+    top, deep_disp = apply_deep_adj(cand, deep, cfg)
+    assert len(top) == 3                        # 榜单宽度 = top_n（3 只全输出）
+    assert len(deep_disp) == 2                  # 深检明细只含深检过的 2 只
+    assert top.iloc[0]["code"] == "600519"      # score3+行业0.5+基金0.5+筹码0.4+形态0.3=4.7
+    assert top.iloc[0]["score_adj"] == pytest.approx(4.7)
+    # 000001 未深检：无基金/筹码/形态加成，score_adj = score + 行业加成（0）
+    row = top[top["code"] == "000001"].iloc[0]
+    assert row["score_adj"] == pytest.approx(2.0)
+    assert row["fund_bonus"] == 0.0 and row["chip_adj"] == 0.0

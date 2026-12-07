@@ -10,6 +10,26 @@ import pandas as pd
 from .config import Config
 
 
+def _norm_ipo(x):
+    """IPO 日期统一为可解析字符串：float 整数(20261128.0)→去 .0；NaN/None→None。
+    东财快照的 f26 是数字(20261128 读 CSV 后可能是 float)，baostock 是 '2001-08-27'。"""
+    if x is None or (isinstance(x, float) and x != x):
+        return None
+    s = str(x).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s
+
+
+def listing_days(ipo: pd.Series) -> pd.Series:
+    """上市自然日数：兼容东财数字格式(20261128)与 baostock 横线格式(2001-08-27)。
+    无法解析的返回 NaN（次新过滤时 NaN 不拦截，避免误杀缺数据的票）。"""
+    raw = ipo.map(_norm_ipo)
+    listed = pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
+    listed = listed.fillna(pd.to_datetime(raw, errors="coerce"))
+    return (pd.Timestamp(dt.date.today()) - listed).dt.days
+
+
 def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     """对快照做清洗，返回“可买入股票池”。"""
     d = df.copy()
@@ -36,11 +56,8 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
 
     # 3) 排除次新（上市不足 N 天）。IPO 日期是 YYYYMMDD 日历串，必须换算成真实自然日差，
     #    不能拿两个日期整数字面值相减——跨月/跨年会虚增（如 20261201-20261128=73 天），
-    #    导致次新过滤几乎全年失效。用 pd.to_datetime 解析后取 .days。
-    ipo = pd.to_numeric(d["ipo_date"], errors="coerce")
-    today = dt.date.today()
-    listed = pd.to_datetime(ipo.astype("Int64").astype(str), format="%Y%m%d", errors="coerce")
-    days_listed = (pd.Timestamp(today) - listed).dt.days
+    #    导致次新过滤几乎全年失效。listing_days 兼容东财数字/baostock 横线两种格式。
+    days_listed = listing_days(d["ipo_date"])
     d["days_listed"] = days_listed
     d = d[(days_listed.isna()) | (days_listed >= cfg.min_listing_days)]
 

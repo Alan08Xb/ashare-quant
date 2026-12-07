@@ -33,7 +33,7 @@ from .fetch import fetch_kline, fetch_kline_close, fetch_market_snapshot, fetch_
 from .history import list_available_days, load_deep_history, load_history, save_deep_snapshot, save_snapshot
 from .report import write_reports
 from .staticdb import load_static, merge_static, save_static
-from .universe import clean_universe, industry_stats
+from .universe import clean_universe, industry_stats, listing_days
 
 
 def _run(print_top_only: bool = False) -> pd.DataFrame:
@@ -42,10 +42,28 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
 
     # ===== 当日数据仓库优先 =====
     # 东财拉取任务(NAS)已在 10:00 落库当日东财数据 → 100% 从库拉取，纯本地、零网络、秒级。
-    # 库不新鲜(拉取失败/非交易日) → 走下方现有降级路径(新浪+baostock)。
+    # 库不新鲜(拉取失败/非交易日) → 先给东财第二次机会（保险重拉），仍失败走降级路径。
     if dailydb.is_fresh(cfg, day):
         print(f"[run] 当日数据仓库已更新（data/dailydb/{day}/），100% 从静态库拉取…")
         return _run_from_db(day, cfg, print_top_only)
+
+    # 保险重拉（2026-12）：收到 dispatch 但当日东财数据没落库（NAS 拉取失败/监控补触发），
+    # 在 Actions 上再拉一次东财。NAS 失败不一定等于东财挂了——可能只是 NAS 侧网络/临时
+    # 风暴，Actions 另一条链路常能成功。成功 → 100% 东财数据（最理想，按现流程从库渲染）；
+    # 失败 → 原降级路径（新浪+baostock）。fast 模式快照重试 1×45s、深检重试 1×60s：
+    # 东财对机房 IP 屏蔽时 ~2 分钟判死，不白等 NAS 的 25 分钟重试预算。
+    if not print_top_only:
+        print("[run] 当日东财数据未收到，尝试在 Actions 上重新拉取一次东财（保险）…")
+        try:
+            rc = pull.pull(cfg, fast=True)
+            if rc == 0:
+                print("[run] ✅ 重新拉取东财成功，按现流程从库渲染（东财数据优先）…")
+                return _run_from_db(day, cfg, print_top_only)
+            print("[run] 重新拉取东财未成功，按现流程走降级路径（新浪+baostock）…",
+                  file=sys.stderr)
+        except Exception as e:
+            print(f"[run] !! 重新拉取东财异常（{type(e).__name__}: {e}），"
+                  f"按现流程走降级路径…", file=sys.stderr)
 
     print(f"[1/6] 抓取全市场快照（{dt.datetime.now().strftime('%H:%M:%S')}）...")
     snap, source = fetch_market_snapshot(cfg.market_fs(), cfg.snapshot_fields())
@@ -173,11 +191,14 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
                             added += 1
                 print(f"      动量兜底: 东财K线覆盖 {cov0}/{len(coarse)}, "
                       f"baostock 补 {added} 只", file=sys.stderr)
-            # 次新复核：新浪无上市日，用 baostock 上市日回填后排除不足 N 天的
+            # 次新复核：新浪无上市日，用 baostock 上市日回填后排除不足 N 天的。
+            # 注意 baostock 的 ipoDate 是 "2001-08-27"（带横线）——不能 to_numeric 后整数
+            # 相减：横线日期全变 NaN → 次新过滤静默失效；且整数相减跨月/跨年虚增天数
+            # （20261205-20261128=77 天），与 universe.py 修过的 days_listed 同款坑。
+            # 复用 universe.listing_days：统一按真实自然日差过滤，兼容两种日期格式。
             if "ipo_date" in fund.columns:
                 coarse["ipo_date"] = coarse["code"].astype(str).map(fund["ipo_date"])
-                ipo = pd.to_numeric(coarse["ipo_date"], errors="coerce")
-                days = int(dt.date.today().strftime("%Y%m%d")) - ipo
+                days = listing_days(coarse["ipo_date"])
                 coarse = coarse[days.isna() | (days >= cfg.min_listing_days)]
         except Exception as e:
             print(f"      !! baostock 补齐失败（{type(e).__name__}: {e}），"
@@ -394,6 +415,8 @@ def _deep_backtest(cfg: Config) -> None:
     _line("  筹码集中(conc90<0.15)", (c90 < 0.15).fillna(False))
     _line("  贴成本(主力浮盈小)", ca >= 0.4)
     _line("  追高风险(chip_adj<=-0.4)", ca <= -0.4)
+    rcv = _col_num("roe_cv", np.nan)
+    _line(f"  ROE稳定(roe_cv<{cfg.roe_cv_max})", (rcv < cfg.roe_cv_max).fillna(False))
 
     # 精调分排序有效性（P1 修复）：score_adj 是否比纯因子分 score 对后 20 日收益更有预测力。
     # 需要 deep_<day>.csv 带 score/score_adj 列（2026-12 后存档才有；旧快照自动跳过）。
