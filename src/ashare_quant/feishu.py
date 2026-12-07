@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import requests
 
@@ -199,25 +200,100 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
     return elements
 
 
-def send_webhook(webhook: str, elements: list) -> int:
-    """POST 到飞书机器人 webhook。成功返回 0，失败返回非 0。"""
-    payload = {
+# 飞书自定义机器人卡片整包 JSON 上限 100KB（超了报 code 11246
+# "card content size is over limit, the mas size is 100kb"），一次超限整条推送全丢。
+# 2026-12-07 事故就是 AI 三段解读吃满 max_tokens（中文约 70KB）+ 两张表 30KB > 100KB。
+# 对策：选股表与 AI 解读**分成两张卡片**发，各自单独算限额，AI 全文不再被截断。
+CARD_MAX_BYTES = 95 * 1024
+# 单张 AI 卡正文字符上限：中文 3 字节/字，12000 字 ≈ 35KB，远低于 100KB。
+# 超过就按行拆成「AI 解读 1/2、2/2」多条，保证全文都能看到。
+AI_CARD_CHARS = 12000
+# 多张卡之间的间隔（秒）：同步顺序发送，群消息顺序稳定；飞书限流 100 条/分钟，2-3 条无压力。
+CARD_GAP_SECONDS = 0.6
+
+
+def _split_text(text: str, limit: int) -> list[str]:
+    """按行把长文本切成每段 ≤ limit 字符（超长单行硬切），避免整段丢失。"""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    cur: list[str] = []
+    size = 0
+    for ln in text.splitlines(keepends=True):
+        while len(ln) > limit:          # 极端情况：单行本身就超限，硬切
+            if cur:
+                parts.append("".join(cur))
+                cur, size = [], 0
+            parts.append(ln[:limit])
+            ln = ln[limit:]
+        if size + len(ln) > limit and cur:
+            parts.append("".join(cur))
+            cur, size = [], 0
+        cur.append(ln)
+        size += len(ln)
+    if cur:
+        parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def build_ai_card(text: str, idx: int = 1, total: int = 1) -> list:
+    """AI 解读卡片的 elements（飞书 markdown 组件：标题/粗体/列表都支持）。"""
+    head = "**AI 解读**" + (f"（{idx}/{total}）" if total > 1 else "")
+    return [
+        {"tag": "markdown", "content": head + "\n" + (text or "").strip()},
+        {"tag": "note", "elements": [{"tag": "plain_text",
+                                      "content": "AI 生成内容，仅供研究参考，不构成投资建议。"}]},
+    ]
+
+
+def build_payload(elements: list, title: str = "A股多因子选股 · 每日推送",
+                  template: str = "blue") -> dict:
+    """把 elements 包成 webhook 请求体。"""
+    return {
         "msg_type": "interactive",
         "card": {
             "config": {"wide_screen_mode": True},
             "header": {
-                "title": {"tag": "plain_text", "content": "A股多因子选股 · 每日推送"},
-                "template": "blue",
+                "title": {"tag": "plain_text", "content": title},
+                "template": template,
             },
             "elements": elements,
         },
     }
-    r = requests.post(webhook, json=payload, timeout=30)
-    data = r.json()
+
+
+def payload_bytes(payload: dict) -> int:
+    """请求体的 UTF-8 字节数（飞书按整包大小算限额）。"""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def send_card(webhook: str, title: str, elements: list, template: str = "blue") -> int:
+    """发一张卡片。成功返回 0，失败返回非 0。"""
+    payload = build_payload(elements, title, template)
+    size = payload_bytes(payload)
+    if size > 100 * 1024:   # 飞书硬限，发了也是 11246，直接判失败留日志
+        print(f"飞书推送跳过（{title}）：{size / 1024:.1f}KB 超过 100KB 硬限",
+              file=sys.stderr)
+        return 1
+    try:
+        r = requests.post(webhook, json=payload, timeout=30)
+        data = r.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"飞书推送失败（{title}）：{e}", file=sys.stderr)
+        return 1
     if r.status_code == 200 and data.get("code") == 0:
+        print(f"[feishu] 已发送 {title}（{size / 1024:.1f}KB）")
         return 0
-    print(f"飞书推送失败：HTTP {r.status_code} {data}", file=sys.stderr)
+    print(f"飞书推送失败（{title}）：HTTP {r.status_code} {data}", file=sys.stderr)
     return 1
+
+
+def send_webhook(webhook: str, elements: list) -> int:
+    """单卡发送（兼容旧调用）。"""
+    return send_card(webhook, "A股多因子选股 · 每日推送", elements)
 
 
 def push_latest(cfg: Config) -> int:
@@ -246,8 +322,38 @@ def push_latest(cfg: Config) -> int:
     # 记录的取行（DEEP_TOP=100 全覆盖，前 50 只全有）→ TOP50 榜单 + TOP50 深检明细。
     n = int(os.environ.get("FEISHU_TOP", "50"))
 
-    elements = build_card(top, meta, data.get("backtest", {}), deep, ai_text, page_url, n)
-    return send_webhook(webhook, elements)
+    bt = data.get("backtest", {})
+    rc = 0
+
+    # 卡片 1：选股榜 + 深检明细 + 报告链接。AI 解读另起卡片，
+    # 单张卡片各自 ≤ 100KB 硬限，避免再被 AI 长文拖累整条推送失败。
+    card = None
+    for rows in (n, min(n, 30), min(n, 20), min(n, 10)):
+        els = build_card(top, meta, bt, deep, "", page_url, rows)
+        size = payload_bytes(build_payload(els))
+        if size <= CARD_MAX_BYTES:
+            card = els
+            print(f"[feishu] 选股卡 {size / 1024:.1f}KB（表格 {rows} 行）")
+            break
+        print(f"[feishu] 选股卡超限跳过 n={rows}：{size / 1024:.1f}KB "
+              f"> {CARD_MAX_BYTES / 1024:.0f}KB", file=sys.stderr)
+    if card is None:   # 极端：全都不达标就用最窄的一张
+        card = build_card(top, meta, bt, deep, "", page_url, min(n, 10))
+    rc |= send_card(webhook, "A股多因子选股 · 每日推送", card)
+
+    # 卡片 2..k：AI 解读全文。按 AI_CARD_CHARS 切段（超了就 1/2、2/2），
+    # 所以长文不再被截断，也不用挤进表格卡。
+    if ai_text.strip():
+        chunks = _split_text(ai_text, AI_CARD_CHARS)
+        total = len(chunks)
+        print(f"[feishu] AI 解读 {len(ai_text)} 字 → {total} 张卡片")
+        for i, ch in enumerate(chunks, 1):
+            if i > 1:
+                time.sleep(CARD_GAP_SECONDS)
+            title = "A股多因子选股 · AI 解读" + (f"（{i}/{total}）" if total > 1 else "")
+            rc |= send_card(webhook, title, build_ai_card(ch, i, total),
+                            template="turquoise")
+    return rc
 
 
 def run_cli(cfg: Config) -> None:

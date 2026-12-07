@@ -92,6 +92,8 @@ jobs:
         if: success() && env.FEISHU_WEBHOOK != ''
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
-          PAGE_URL: ${{ vars.PAGE_URL }}
+          # vars.PAGE_URL 没配时兜底到 GitHub Pages 地址（vars 在 Settings→Secrets
+          # and variables→Actions→Variables 里设置）
+          PAGE_URL: ${{ vars.PAGE_URL || 'https://Alan08Xb.github.io/ashare-quant/' }}
           FEISHU_TOP: '50'      # 卡片推送：TOP50 选股榜 + TOP50 深检明细（深检池 100 全覆盖，前 50 全有明细）
         run: python -m ashare_quant feishu

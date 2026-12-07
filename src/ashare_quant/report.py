@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import html as _html
 import json
 import numbers
 import os
+import re
 
 import pandas as pd
 
@@ -127,7 +129,65 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
     return "\n".join(lines)
 
 
-def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFrame | None = None) -> str:
+def _md_to_html(text: str) -> str:
+    """AI 输出的极简 markdown → HTML（标题/列表/粗体/行内代码/段落）。
+
+    不引第三方依赖：AI 文本只用于网页报告展示，够看即可。
+    """
+    out: list[str] = []
+    state = {"ul": False, "ol": False}
+
+    def close_list() -> None:
+        if state["ul"]:
+            out.append("</ul>")
+            state["ul"] = False
+        if state["ol"]:
+            out.append("</ol>")
+            state["ol"] = False
+
+    def inline(s: str) -> str:
+        s = _html.escape(s)
+        s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        return s
+
+    for raw in text.splitlines():
+        t = raw.strip()
+        if not t:
+            close_list()
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)$", t)
+        if m:
+            close_list()
+            lvl = min(6, len(m.group(1)) + 2)  # AI 的 # 从 h3 起，避免盖过页面 h1
+            out.append(f"<h{lvl}>{inline(m.group(2))}</h{lvl}>")
+            continue
+        m = re.match(r"^[-*+]\s+(.*)$", t)
+        if m:
+            if state["ol"]:
+                close_list()
+            if not state["ul"]:
+                out.append("<ul>")
+                state["ul"] = True
+            out.append(f"<li>{inline(m.group(1))}</li>")
+            continue
+        m = re.match(r"^\d+[.)]\s+(.*)$", t)
+        if m:
+            if state["ul"]:
+                close_list()
+            if not state["ol"]:
+                out.append("<ol>")
+                state["ol"] = True
+            out.append(f"<li>{inline(m.group(1))}</li>")
+            continue
+        close_list()
+        out.append(f"<p>{inline(t)}</p>")
+    close_list()
+    return "\n".join(out)
+
+
+def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFrame | None = None,
+                ai_text: str = "") -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     bt = backtest or {}
     bt_html = ""
@@ -188,6 +248,15 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
   <tbody>{chr(10).join(dtrs)}</tbody></table></div>
 </div>"""
 
+    # AI 解读卡片：卡片截图/网页里都能看到完整解读（飞书卡片只放前 3500 字）
+    ai_html = ""
+    if ai_text and ai_text.strip():
+        ai_html = f"""
+<div class="card">
+  <h3>AI 解读 <span class="tag">模型生成 · 请自行核对数据</span></h3>
+  <div class="ai">{_md_to_html(ai_text)}</div>
+</div>"""
+
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -209,6 +278,12 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
 .meta span{{background:#22262f;border:1px solid var(--line);padding:4px 10px;border-radius:8px;font-size:12px;color:var(--mut)}}
 .warn{{margin-top:10px;padding:8px 12px;border:1px solid #b58900;border-radius:8px;background:rgba(181,137,0,.12);color:#e8c766;font-size:12px}}
 .disclaimer{{font-size:12px;color:var(--mut);margin-top:20px}}
+.ai{{font-size:13px;line-height:1.75}}
+.ai h3,.ai h4,.ai h5{{margin:14px 0 6px;font-size:14px;color:var(--acc)}}
+.ai p{{color:var(--mut);margin:6px 0}}
+.ai ul,.ai ol{{margin:6px 0 6px 20px;color:var(--mut)}}
+.ai li{{margin:3px 0}}
+.ai code{{background:#22262f;padding:1px 5px;border-radius:4px;font-size:12px}}
 </style></head><body><div class="wrap">
 <h1>A股多因子选股 <small>更新于 {now}</small></h1>
 <div class="meta">
@@ -224,6 +299,7 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
   <tbody>{tbody}</tbody></table></div>
 </div>
 {deep_html}
+{ai_html}
 <p class="disclaimer">仅供研究参考，不构成投资建议。数据来自东方财富公开接口，可能存在缺失或延迟。</p>
 </div></body></html>"""
 
