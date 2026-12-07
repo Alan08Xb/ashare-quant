@@ -205,35 +205,62 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
 # 实测 29.7KB 的选股卡发送成功、34.4KB 的 AI 卡被 11246 拒绝，
 # 真实阈值就在 30KB 附近。教训：别用文档/报错里的数字推算预算，用实测点。
 CARD_MAX_BYTES = 30 * 1024
-# 单张 AI 卡正文字符上限：中文 3 字节/字，6000 字 ≈ 18KB，
-# 加上卡片框架仍远低于 30KB（12000 字 ≈ 35KB 会被拒）。
-AI_CARD_CHARS = 6000
+# 单张 AI 卡正文的字节预算（飞书按 UTF-8/JSON 字节算，不是字数）。
+# 取 24KB 给卡片框架与 JSON 转义留余量：中文 3 字节/字、数字标点 1 字节，
+# 中文约 8000 字、纯数字表能放更多。段数由总字节决定，各段长度均分，
+# 避免出现“12728 字切成 6000/6000/728，最后一张只有 2KB”的难看切法。
+AI_CARD_BYTES = 24 * 1024
 # 多张卡之间的间隔（秒）：同步顺序发送，群消息顺序稳定；飞书限流 100 条/分钟，2-3 条无压力。
 CARD_GAP_SECONDS = 0.6
 
 
-def _split_text(text: str, limit: int) -> list[str]:
-    """按行把长文本切成每段 ≤ limit 字符（超长单行硬切），避免整段丢失。"""
+def _utf8_len(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+
+def _cut_bytes(s: str, budget: int) -> tuple[str, str]:
+    """从 s 头部切出 ≤ budget 字节的一段（按字符边界），返回 (头, 尾)。"""
+    head: list[str] = []
+    used = 0
+    for ch in s:
+        w = _utf8_len(ch)
+        if used + w > budget:
+            break
+        head.append(ch)
+        used += w
+    return "".join(head), s[len(head):]
+
+
+def _split_text(text: str, budget: int) -> list[str]:
+    """按 UTF-8 字节把长文本切成段数最少、长度尽量均匀的若干段（每段 ≤ budget）。
+
+    段数 = ceil(总字节/budget)，切点优先落在换行处并在接近均分值时就断，
+    因此不会出现“最后一段只有几百字节”的碎片卡。
+    """
     text = (text or "").strip()
     if not text:
         return []
-    if len(text) <= limit:
+    total = _utf8_len(text)
+    if total <= budget:
         return [text]
+    n = -(-total // budget)
+    target = total / n            # 各段目标字节
     parts: list[str] = []
     cur: list[str] = []
     size = 0
     for ln in text.splitlines(keepends=True):
-        while len(ln) > limit:          # 极端情况：单行本身就超限，硬切
+        while _utf8_len(ln) > budget:          # 病态超长单行：先按预算硬切
             if cur:
                 parts.append("".join(cur))
                 cur, size = [], 0
-            parts.append(ln[:limit])
-            ln = ln[limit:]
-        if size + len(ln) > limit and cur:
+            head, ln = _cut_bytes(ln, budget)
+            parts.append(head)
+        w = _utf8_len(ln)
+        if size and (size + w > budget or size + w / 2 > target):
             parts.append("".join(cur))
             cur, size = [], 0
         cur.append(ln)
-        size += len(ln)
+        size += w
     if cur:
         parts.append("".join(cur))
     return [p.strip() for p in parts if p.strip()]
@@ -305,11 +332,11 @@ def send_webhook(webhook: str, elements: list) -> int:
 
 def push_ai_cards(webhook: str, text: str) -> int:
     """AI 解读按段发卡；某段仍被飞书判超限就对半再切重发（最多 4 轮）。"""
-    queue = _split_text(text, AI_CARD_CHARS)
+    queue = _split_text(text, AI_CARD_BYTES)
     if not queue:
         return 0
     total = len(queue)
-    print(f"[feishu] AI 解读 {len(text)} 字 → {total} 张卡片")
+    print(f"[feishu] AI 解读 {len(text)} 字 / {_utf8_len(text)} 字节 → {total} 张卡片")
     rc, i, rounds, sent = 0, 0, 0, 0
     while i < len(queue):
         ch = queue[i]
@@ -323,8 +350,8 @@ def push_ai_cards(webhook: str, text: str) -> int:
             sent += 1
             continue
         rc = 1
-        if data.get("code") == 11246 and len(ch) > 1200 and rounds < 4:
-            subs = _split_text(ch, (len(ch) + 1) // 2)
+        if data.get("code") == 11246 and _utf8_len(ch) > 2400 and rounds < 4:
+            subs = _split_text(ch, max(1200, _utf8_len(ch) // 2))
             queue[i - 1:i] = subs
             total += len(subs) - 1
             i -= 1
