@@ -18,10 +18,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 
 import pandas as pd
+
+# 北京时区（UTC+8，无 DST）
+_BJ = dt.timezone(dt.timedelta(hours=8))
 
 
 def day_dir(cfg, date: str) -> str:
@@ -43,21 +47,60 @@ def load_manifest(cfg, date: str) -> dict:
         return {}
 
 
-def is_fresh(cfg, date: str) -> bool:
-    """当日数据仓库是否新鲜可用：东财快照来源且 status==success。"""
-    m = load_manifest(cfg, date)
-    return bool(m) and m.get("date") == date \
-        and m.get("status") == "success" and m.get("source") == "eastmoney"
+def _parse_updated_at(m: dict) -> dt.datetime | None:
+    """解析 manifest.updated_at 为 aware 北京时间。旧 manifest 存 naive 本地时间
+    （NAS 是北京时间）→ 补 UTC+8；带 tz 的规范化到北京。解析失败返回 None。"""
+    raw = m.get("updated_at")
+    if not raw:
+        return None
+    try:
+        t = dt.datetime.fromisoformat(str(raw))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=_BJ)
+        return t.astimezone(_BJ)
+    except (ValueError, TypeError):
+        return None
+
+
+def is_fresh(cfg, date: str, now_bj: dt.datetime | None = None) -> bool:
+    """当日数据仓库是否新鲜可用（2026-12 收紧口径）：
+
+    date==当日 && source==eastmoney && status==success
+    && 更新于北京时间当日 09:45 之后（开盘 15 分钟后才认新鲜，防隔夜旧库）
+    && 更新时间距今 ≤ fresh_window_hours（默认 1h；NAS 10:00 落库→dispatch
+       正常命中；watchdog 下午补跑落库需在 1h 内 dispatch，超窗走保险重拉，
+       fast 模式 ~2 分钟判死，可接受）。
+    now_bj 供测试注入固定时间；生产环境默认取当前北京时间。
+    """
+    if not (m := load_manifest(cfg, date)):
+        return False
+    if m.get("date") != date or m.get("status") != "success" or m.get("source") != "eastmoney":
+        return False
+    t = _parse_updated_at(m)
+    if t is None:
+        return False
+    now = now_bj or dt.datetime.now(_BJ)
+    if (now - t).total_seconds() > cfg.fresh_window_hours * 3600:
+        return False
+    try:
+        hh, mm = (int(x) for x in cfg.fresh_after_bj.split(":"))
+        after = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except (ValueError, AttributeError):
+        after = t.replace(hour=9, minute=45, second=0, microsecond=0)
+    return t >= after
 
 
 def mark_status(cfg, date: str, status: str, source: str, meta: dict, universe: str) -> None:
-    """写/更新当日 manifest（pull 拉取成功/失败时调用）。"""
+    """写/更新当日 manifest（pull 拉取成功/失败时调用）。
+
+    updated_at 存北京时间带时区（ISO8601），供 Actions（UTC）侧 is_fresh 无歧义解析。
+    """
     os.makedirs(day_dir(cfg, date), exist_ok=True)
     m = {
         "date": date,
         "status": status,
         "source": source,
-        "updated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "updated_at": dt.datetime.now(_BJ).isoformat(timespec="seconds"),
         "universe": universe,
     }
     with open(manifest_path(cfg, date), "w", encoding="utf-8") as f:

@@ -27,7 +27,7 @@ from . import dailydb
 from . import pull
 from .deep import deep_check
 from .deep_bs import deep_check_from_baostock
-from .factors import annualized_vol, compute_factors
+from .factors import add_momentum_columns, annualized_vol, compute_factors
 from .feishu import push_latest
 from .fetch import fetch_kline, fetch_kline_close, fetch_market_snapshot, fetch_pool_closes
 from .history import list_available_days, load_deep_history, load_history, save_deep_snapshot, save_snapshot
@@ -120,21 +120,11 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
 
-    # P1 动量结构：用已抓 K 线补算中期动量列。A股 ≤1 个月强反转、3-12 月动量有效，
-    # 单期 60 日动量夹在中间有效性偏弱。补 ret_120(中长期窗口)与 ret_20(近月)两列，
-    # _raw_momentum 取"ret_120 − w·ret_20"剔除近月反转。缺失 code 的列置 NaN → 因子回退 ret_60。
-    def _ret_n(s, n):
-        if s is None or len(s) <= n:
-            return float("nan")
-        base = s.iloc[-1 - n]
-        if not base or base != base or base <= 0:   # 防 0/NaN 收盘 → 除零，只丢这一只
-            return float("nan")
-        return float((s.iloc[-1] / base - 1) * 100)
-
-    uni["ret_120"] = uni["code"].astype(str).map(
-        lambda c: _ret_n(closes.get(str(c).zfill(6)), cfg.momentum_window))
-    uni["ret_20"] = uni["code"].astype(str).map(
-        lambda c: _ret_n(closes.get(str(c).zfill(6)), cfg.momentum_reverse_win))
+    # P1 动量结构：用已抓 K 线补算中期动量列（与 pull 主链路共用 add_momentum_columns，
+    # 保证主/降级口径一致）。A股 ≤1 个月强反转、3-12 月动量有效，单期 60 日动量夹在
+    # 中间有效性偏弱。补 ret_120(中长期窗口)与 ret_20(近月)两列，_raw_momentum 取
+    # "ret_120 − w·ret_20"剔除近月反转。缺失 code 的列置 NaN → 因子回退 ret_60。
+    uni = add_momentum_columns(uni, closes, cfg)
 
     # 新浪源若已回填静态库(行业/ROE/毛利/净利/上市日)，quality 与 industry_bonus 已生效，
     # 走和东财一样的单遍打分，不再两段式(那段只为补缺失基本面)。仅当新浪源且静态库也为空
@@ -299,11 +289,22 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         print(f"        {k:5s}  {p}")
     if bt.get("ok"):
         hz = bt.get("horizons", {})
-        print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日）：")
+        print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日 · "
+              f"已扣成本 {bt.get('cost_per_side', 0):.2%}/边）：")
         for n in sorted(hz, key=int):
             p = hz[n]
-            print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%} | RankIC {p['ic_mean']:+.3f} "
+            net = p.get("spread_net_mean")
+            net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
+            print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%}{net_s} | RankIC {p['ic_mean']:+.3f} "
                   f"| ICIR {p['icir']:+.2f} | 多头占优 {p['hit_rate']:.0%} | 样本 {p['valid_days']}天")
+        # 单因子 IC 分解（2026-12）：识别帮倒忙的因子
+        pf = bt.get("per_factor_ic") or {}
+        if pf:
+            print("单因子 RankIC（主周期）：")
+            for f, m in pf.items():
+                if str(bt["main_horizon"]) in m:
+                    d = m[str(bt["main_horizon"])]
+                    print(f"  {f:12s} IC {d['ic_mean']:+.3f} | ICIR {d['icir']:+.2f} | {d['days']}天")
     _print_top(top)
     return top
 
@@ -343,11 +344,21 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
         print(f"        {k:5s}  {p}")
     if bt.get("ok"):
         hz = bt.get("horizons", {})
-        print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日）：")
+        print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日 · "
+              f"已扣成本 {bt.get('cost_per_side', 0):.2%}/边）：")
         for n in sorted(hz, key=int):
             p = hz[n]
-            print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%} | RankIC {p['ic_mean']:+.3f} "
+            net = p.get("spread_net_mean")
+            net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
+            print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%}{net_s} | RankIC {p['ic_mean']:+.3f} "
                   f"| ICIR {p['icir']:+.2f} | 多头占优 {p['hit_rate']:.0%} | 样本 {p['valid_days']}天")
+        pf = bt.get("per_factor_ic") or {}
+        if pf:
+            print("单因子 RankIC（主周期）：")
+            for f, m in pf.items():
+                if str(bt["main_horizon"]) in m:
+                    d = m[str(bt["main_horizon"])]
+                    print(f"  {f:12s} IC {d['ic_mean']:+.3f} | ICIR {d['icir']:+.2f} | {d['days']}天")
     _print_top(top)
     return top
 
@@ -436,12 +447,14 @@ def _deep_backtest(cfg: Config) -> None:
 
 
 def _print_top(top: pd.DataFrame) -> None:
-    print("\n=== Top 组合（精调分 score_adj = 纯因子分 + 行业/基金/筹码/形态加成） ===")
+    print("\n=== Top 组合（精调分 0-100 = 纯因子分 + 行业/基金/筹码/形态加成） ===")
     cols = [c for c in ["rank", "code", "name", "industry", "price", "pct",
-                        "roe", "np_yoy", "pe", "pb", "floatcap", "score_adj", "score"] if c in top.columns]
+                        "roe", "np_yoy", "pe", "pb", "floatcap",
+                        "score_adj_pct", "score_pct"] if c in top.columns]
     disp = top[cols].copy()
     disp["floatcap"] = pd.to_numeric(disp["floatcap"], errors="coerce") / 1e8
-    disp = disp.round({"floatcap": 0, "roe": 1, "pe": 1, "pb": 2, "score_adj": 2, "score": 2, "pct": 2})
+    disp = disp.round({"floatcap": 0, "roe": 1, "pe": 1, "pb": 2,
+                       "score_adj_pct": 1, "score_pct": 1, "pct": 2})
     print(disp.to_string(index=False))
 
 

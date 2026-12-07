@@ -22,7 +22,7 @@ class Config:
     def __init__(self) -> None:
         # ---- 股票池范围 ----
         self.incl_bj: bool = _env("INCL_BJ", False)      # 是否包含北交所（默认排除，流动性差）
-        self.min_listing_days: int = _env("MIN_LISTING_DAYS", 60)   # 排除上市不足 N 天（次新）
+        self.min_listing_days: int = _env("MIN_LISTING_DAYS", 180)  # 排除上市不足 N 天（次新；IPO 首日无涨跌幅的暴涨会污染动量因子，60→180）
         self.exclude_st: bool = _env("EXCLUDE_ST", True) # 排除 ST / *ST / 退市
         self.min_amount: float = _env("MIN_AMOUNT", 5e7) # 单日成交额下限(元)，流动性门槛，默认 5000 万
         self.min_float_cap: float = _env("MIN_FLOAT_CAP", 0.0)      # 流通市值下限(元)，默认不限
@@ -37,12 +37,38 @@ class Config:
         self.size_neutral: bool = _env("SIZE_NEUTRAL", True)  # 市值中性化：在市值分位内去均值，消除大小盘偏差
         self.size_buckets: int = _env("SIZE_BUCKETS", 5) # 市值分位数量
 
-        # 因子权重（价值 / 质量 / 动量 / 低估值质量）
-        # 质量权重默认 1.5：拉高对高 ROE/高毛利公司的偏好，削弱银行“低 PE/PB 天然占优”的影响
-        self.w_value: float = _env("W_VALUE", 1.0)
-        self.w_quality: float = _env("W_QUALITY", 1.5)
-        self.w_momentum: float = _env("W_MOMENTUM", 1.0)
-        self.w_lowvol: float = _env("W_LOWVOL", 0.5)     # 低波动（历史60日真实波动率，默认权重较小）
+        # 因子权重（价值 / 质量 / 动量 / 低波动 / 流动性），合计 1.0
+        # 2026-12 重构：动量权重 1.0→0.15（A股短周期反转、单期60日动量有效性弱且肥尾
+        # 偷权重——原 1.0 的方差贡献 30%+ 与质量 1.5 持平）；质量 0.40 主导；
+        # 新增流动性因子（低换手溢价，A股实证稳定负向）。质量权重 0.40：
+        # 拉高对高 ROE/高毛利公司的偏好，削弱银行“低 PE/PB 天然占优”的影响。
+        self.w_value: float = _env("W_VALUE", 0.25)
+        self.w_quality: float = _env("W_QUALITY", 0.40)
+        self.w_momentum: float = _env("W_MOMENTUM", 0.15)
+        self.w_lowvol: float = _env("W_LOWVOL", 0.10)     # 低波动（历史60日真实波动率）
+        self.w_liquidity: float = _env("W_LIQUIDITY", 0.10)  # 流动性（20日换手率均值，负向=低换手溢价）
+
+        # 质量因子内部子因子权重（对存在的列归一化后加权）：ROE/毛利/净利同比 1，
+        # 营收同比/资产负债率 0.5。负债率负向（低负债质地好）。列缺失自动跳过。
+        self.quality_w: dict[str, float] = {
+            "roe": _env("QUALITY_W_ROE", 1.0),
+            "gross_margin": _env("QUALITY_W_GM", 1.0),
+            "np_yoy": _env("QUALITY_W_NP", 1.0),
+            "revenue_yoy": _env("QUALITY_W_REV", 0.5),   # f41 营收同比（最近季度）
+            "debt": _env("QUALITY_W_DEBT", 0.5),         # f57 资产负债率（最近季度），取负
+        }
+
+        # ---- 因子处理规范（聚宽 CNE5 口径）----
+        # 去极值：2.5σ 截断替代 1%/99% 分位——分位缩尾对 320% 这种极端涨幅仍留肥尾，
+        # σ 截断按分布形状压极值。0=关闭（回退分位缩尾）。
+        self.winsor_sigma: float = _env("WINSOR_SIGMA", 2.5)
+        # 秩正态化（inverse normal transform）：横截面分位→正态反函数，抗肥尾。
+        # 实测动量方差贡献 30.4%→20%、质量 28.7%→42.3%（质量自然恢复主导）。
+        # False=旧 z-score。
+        self.rank_normalize: bool = _env("RANK_NORMALIZE", True)
+        # 行业中性化：因子在行业内去均值（银行和银行比），避免负债率/换手等
+        # 天然带行业结构的因子全市场误杀。行业缺失的股票不做（保持原值）。
+        self.industry_neutral: bool = _env("INDUSTRY_NEUTRAL", True)
 
         # 剔除涨停板（默认不剔）：涨停是实时盘口状态，封板可能随时打开，不代表全天不能买入。
         # 保留逻辑供想剔的用户开 EXCLUDE_LIMIT_UP=true；默认 False 不过度排除真实可买标的。
@@ -61,7 +87,8 @@ class Config:
         # 商誉/存贷双高/质押 等硬雷区此前只打"回避·雷区"标签、不影响排序，雷区股仍
         # 可按 score_adj 排进 Top。这里对硬雷区统一扣 risk_penalty，把它压出榜单，
         # 与清洗层剔 ST/负净资产的口径一致：雷区不是提示，是要付出排序代价。
-        self.risk_penalty: float = _env("RISK_PENALTY", 2.0)   # 硬雷区对 score_adj 的扣分
+        # 2026-12：权重 4.0→1.0 后所有深检离散加成 ÷4 重标度（否则加成会主宰排名）。
+        self.risk_penalty: float = _env("RISK_PENALTY", 0.5)   # 硬雷区对 score_adj 的扣分
 
         # 因子相关性诊断：run 时打印价值/质量/动量/低波两两相关，暴露隐性重复计分。
         self.print_factor_corr: bool = _env("PRINT_FACTOR_CORR", True)
@@ -123,9 +150,10 @@ class Config:
         # 持股比例 HOLD_NUM_RATIO 与环比 CHANGE_RATIO，据此看大基金**持股比例环比**：
         #   增持/新进 → fund_bonus_new(高)；持平持有 → fund_bonus_hold(中)；减持 → fund_bonus_cut(负,压排名)。
         self.fund_top_n: int = _env("FUND_TOP_N", 20)          # 看前 N 大股东（原只前十大）
-        self.fund_bonus_new: float = _env("FUND_BONUS_NEW", 0.5)   # 大基金本季增持/新进 → 分数加成
-        self.fund_bonus_hold: float = _env("FUND_BONUS_HOLD", 0.25)  # 大基金持平持有 → 分数加成
-        self.fund_bonus_cut: float = _env("FUND_BONUS_CUT", -0.2)  # 大基金减持 → 扣分（环比为负）
+        # 2026-12：因子权重重标度 4.0→1.0，离散加成 ÷4 同步缩放，避免加成主宰排名
+        self.fund_bonus_new: float = _env("FUND_BONUS_NEW", 0.125)   # 大基金本季增持/新进 → 分数加成
+        self.fund_bonus_hold: float = _env("FUND_BONUS_HOLD", 0.0625)  # 大基金持平持有 → 分数加成
+        self.fund_bonus_cut: float = _env("FUND_BONUS_CUT", -0.05)  # 大基金减持 → 扣分（环比为负）
         self.fund_change_thresh: float = _env("FUND_CHANGE_THRESH", 0.05)  # 环比增减判定阈值(%)
         self.fund_keywords: list[str] = [k.strip() for k in
             os.environ.get("FUND_KEYWORDS",
@@ -138,17 +166,17 @@ class Config:
         self.chip_pen_dev: float = _env("CHIP_PEN_DEV", 0.20)      # 价/成本线 超过此值开始追高惩罚
         self.chip_pen_profit: float = _env("CHIP_PEN_PROFIT", 0.85)  # 获利盘 超过此比例开始接盘惩罚
         self.chip_bonus_dev: float = _env("CHIP_BONUS_DEV", 0.10)  # 价格贴近成本线 ±此范围内算"主力浮盈小"
-        self.chip_bonus: float = _env("CHIP_BONUS", 0.6)           # 贴成本+基本面好 → 加分
-        self.chip_bonus_dip: float = _env("CHIP_BONUS_DIP", 0.4)   # 主力明显浮亏+基本面好 → 加分(超跌机会)
+        self.chip_bonus: float = _env("CHIP_BONUS", 0.15)           # 贴成本+基本面好 → 加分（÷4 重标度）
+        self.chip_bonus_dip: float = _env("CHIP_BONUS_DIP", 0.1)   # 主力明显浮亏+基本面好 → 加分(超跌机会)
         # 筹码集中度（三角分布法）：90%筹码价带收窄程度。
         # 高度集中(conc90<阈值) + 基本面好 → 主力锁仓、抛压小，给加分。
         self.chip_conc_tight = _env("CHIP_CONC_TIGHT", 0.15)    # 90%筹码集中度低于此值视为"筹码集中"
-        self.chip_bonus_conc = _env("CHIP_BONUS_CONC", 0.4)     # 筹码集中+基本面好 → 加分
+        self.chip_bonus_conc = _env("CHIP_BONUS_CONC", 0.1)     # 筹码集中+基本面好 → 加分（÷4 重标度）
 
         # ---- 结构形态策略（回踩年线 / 平台突破）----
         # 作为深检的补充买点信号，命中且基本面达标时给综合分加分。
         self.pattern_enable = _env("PATTERN_ENABLE", True)       # 是否启用结构形态策略
-        self.pattern_bonus = _env("PATTERN_BONUS", 0.3)          # 命中任一结构形态 → 加分
+        self.pattern_bonus = _env("PATTERN_BONUS", 0.075)        # 命中任一结构形态 → 加分（÷4 重标度）
         self.pattern_yearly_days = _env("PATTERN_YEARLY_DAYS", 60)   # 回踩年线回看天数
         self.pattern_platform_days = _env("PATTERN_PLATFORM_DAYS", 60)  # 平台突破回看天数
         # 平台突破的放量成交额门槛：深检只跑综合分前50名(已过 min_amount=5000万清洗)，
@@ -167,10 +195,10 @@ class Config:
                 "创新药,医疗器械,生物科技,信创,国产软件,操作系统,数据要素,云计算,网络安全,"
                 "量子科技,工业软件,减速器,一体化压铸,固态电池,氢能源,碳纤维,稀土,算力服务器").split(",")
             if k.strip()]
-        # 命中产业政策时的综合分加成。默认 0.3（原 0.5 减弱）：离散加分量级与 z-score
-        # 因子(±3)不同量纲，过高会让 Top 在热门行业(半导体/算力)高度抱团、贝塔集中、
-        # 回撤被行业放大。0.3 是产业逻辑的轻倾斜，不至于盖过纯因子分。
-        self.industry_bonus: float = _env("INDUSTRY_BONUS", 0.3)
+        # 命中产业政策时的综合分加成。0.3→0.075（÷4 重标度，与新权重量纲一致）：
+        # 离散加分量级与 z-score 因子(±3)不同量纲，过高会让 Top 在热门行业(半导体/算力)
+        # 高度抱团、贝塔集中、回撤被行业放大。0.075 是产业逻辑的轻倾斜。
+        self.industry_bonus: float = _env("INDUSTRY_BONUS", 0.075)
 
         # ---- 财务三期加权（基本面深度校验口径） ----
         # 取最近 3 个报告期，按 w0(最新)/w1/w2 加权，权重可调，建议和为 1.0。
@@ -197,6 +225,45 @@ class Config:
         # 数据全喂 50 只会稀释模型对每只的关注，重点标的给足数字、其余归类即可。
         self.ai_deep_top: int = _env("AI_DEEP_TOP", 10)
 
+        # ---- 量比过滤（不进加权分，只做剔除/加分）----
+        # 量比=当日量/过去5日均量，单日情绪噪声大，做加权因子会让排名日频跳动。
+        # 用法：量比≥vol_ratio_exclude 且当日涨幅≥vol_ratio_exclude_pct → 当日过热追高，清洗层剔除；
+        #       量比在 [vol_ratio_bonus_lo, vol_ratio_bonus_hi] 且深检形态命中 → 深检层加分（温和放量确认）。
+        self.vol_ratio_filter: bool = _env("VOL_RATIO_FILTER", True)
+        self.vol_ratio_exclude: float = _env("VOL_RATIO_EXCLUDE", 3.0)
+        self.vol_ratio_exclude_pct: float = _env("VOL_RATIO_EXCLUDE_PCT", 5.0)
+        self.vol_ratio_bonus_lo: float = _env("VOL_RATIO_BONUS_LO", 1.2)
+        self.vol_ratio_bonus_hi: float = _env("VOL_RATIO_BONUS_HI", 2.5)
+        self.vol_ratio_bonus: float = _env("VOL_RATIO_BONUS", 0.05)  # 缩放后的小额确认加分
+
+        # ---- 流动性因子数据（低换手溢价）----
+        # 20 日换手率均值：东财 K 线 f61 有换手，pull 并行抓取算均值；缺失/降级路径
+        # 回退当日换手（新浪快照 turnover），再缺归 0（中性）。
+        self.liquidity_window: int = _env("LIQUIDITY_WINDOW", 20)
+
+        # ---- ROE 口径保护（P1-2）----
+        # 东财 clist f37 是"净资产收益率(加权)"，亏损/未盈利公司可能出现 +115% 这类
+        # 异常值（与 F10 最新报告期 ROEJQ 打架，如 -U 标记公司）。f37 超出
+        # [roe_clamp_min, roe_clamp_max] 视为口径异常，质量因子置 NaN（宁缺勿错）。
+        self.roe_clamp_min: float = _env("ROE_CLAMP_MIN", -50.0)
+        self.roe_clamp_max: float = _env("ROE_CLAMP_MAX", 100.0)
+
+        # ---- 当日数据仓库新鲜度（2026-12 收紧）----
+        # 触发条件：当日 + eastmoney + success + 更新时间距今 ≤ FRESH_WINDOW_HOURS
+        # + 更新时间在北京时间当日 09:45 之后（开盘后 15 分钟才认新鲜）。
+        # 1h 窗口：NAS 10:00 落库 → Actions 10:0x dispatch 正常命中；watchdog 下午
+        # 补跑落库 → dispatch 需在落库后 1h 内才命中，超窗口走保险重拉（可接受，
+        # fast 模式 ~2 分钟判死）。防"隔夜旧库被当成当日新鲜"。
+        self.fresh_window_hours: float = _env("FRESH_WINDOW_HOURS", 1.0)
+        self.fresh_after_bj: str = _env("FRESH_AFTER_BJ", "09:45")  # 北京时间 HH:MM
+
+        # ---- 回测（2026-12）----
+        # 单边交易成本近似（印花税+佣金+滑点），回测分组收益扣 2×单边（多空两端）。
+        # 20 日持仓周期假设一次买卖；近似值，报告注明非真实净值。
+        self.bt_cost_per_side: float = _env("BT_COST_PER_SIDE", 0.0015)
+        # IC/IR 滚动加权：需要 ≥60 日历史才有统计意义，默认关；单因子 IC 分解表先输出。
+        self.icir_weighted: bool = _env("ICIR_WEIGHTED", False)
+
         # ---- 回测 / 历史 ----
         self.history_dir: str = os.path.join(".", "data", "history")
         self.report_dir: str = os.path.join(".", "reports")
@@ -212,8 +279,8 @@ class Config:
         return [
             "f2", "f3", "f6", "f7", "f8", "f9", "f10",
             "f12", "f14", "f18", "f20", "f21", "f23", "f24",
-            "f25", "f26", "f37", "f40", "f45", "f46", "f49",
-            "f50", "f100",
+            "f25", "f26", "f37", "f40", "f41", "f45", "f46",
+            "f49", "f50", "f57", "f100",
         ]
 
     def market_fs(self) -> str:

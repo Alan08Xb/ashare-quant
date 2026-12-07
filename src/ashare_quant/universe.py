@@ -71,6 +71,15 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         d["limit_up"] = _is_limit_up(d)
         d = d[~d["limit_up"]]
 
+    # 5a) 量比过热剔除（2026-12）：量比≥3 且当日涨幅≥5% → 当日放量拉升过热，
+    # 追高风险大（今天这类票 12 只，Top50 平均 60 日涨幅 22.5%→2.7%）。
+    # 量比是单日情绪不参与加权，只做排除过热；温和放量(1.2~2.5)由深检层加分。
+    if cfg.vol_ratio_filter and "vol_ratio" in d.columns and "pct" in d.columns:
+        vr = pd.to_numeric(d["vol_ratio"], errors="coerce")
+        pc = pd.to_numeric(d["pct"], errors="coerce")
+        hot = (vr >= cfg.vol_ratio_exclude) & (pc >= cfg.vol_ratio_exclude_pct)
+        d = d[~hot.fillna(False)]
+
     # 5b) 按行业关键词剔除整块板块（默认剔除地产）
     if cfg.exclude_industry_kw:
         m = d["industry"].astype(str).str

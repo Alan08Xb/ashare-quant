@@ -47,10 +47,18 @@ def _sample_df(n=400) -> pd.DataFrame:
     })
 
 
-def test_winsorize_clips_outliers():
-    s = pd.Series([1.0, 2.0, 3.0, 1000.0, -500.0, 4.0])
+def test_winsorize_sigma_clips_outliers():
+    # 默认 2.5σ 截断：大样本下单侧离群被压回 mean±2.5σ 边界
+    s = pd.Series(list(range(1, 30)) + [1000.0])     # 1 个 1000 离群，其余 1..29
     w = winsorize(s)
-    # 缩尾后，最值应等于原始数据对应分位数
+    assert w.max() < 1000.0
+    assert w.max() > 29.0                            # 边界在离群与正常值之间
+
+
+def test_winsorize_quantile_fallback():
+    # sigma<=0 时回退 1%/99% 分位缩尾（旧行为）
+    s = pd.Series([1.0, 2.0, 3.0, 1000.0, -500.0, 4.0])
+    w = winsorize(s, sigma=0)
     assert w.max() == s.quantile(0.99)
     assert w.min() == s.quantile(0.01)
 

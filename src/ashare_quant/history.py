@@ -14,7 +14,7 @@ SNAPSHOT_COLS = [
     "code", "name", "industry", "price", "pct", "amount", "turnover",
     "pe", "pb", "mktcap", "floatcap", "ret_60", "ret_ytd", "roe",
     "gross_margin", "np_yoy", "net_profit",
-    "f_value", "f_quality", "f_momentum", "f_lowvol", "score", "rank",
+    "f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity", "score", "rank",
 ]
 
 

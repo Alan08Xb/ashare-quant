@@ -28,7 +28,24 @@ FMT = {
     "turnover": "{:.1f}%",
     "score": "{:.2f}",
     "score_adj": "{:.2f}",
+    # 0-100 相对强度分（2026-12）：展示层用，替代原始 z 分观感
+    "score_pct": "{:.1f}",
+    "score_adj_pct": "{:.1f}",
 }
+
+
+def norm_score(s: pd.Series) -> pd.Series:
+    """0-100 相对强度分：min-max 归一化（保留分差信息）。
+
+    z 分加权和的绝对值没有业务含义（均值 0），用户看 2~6 的小数会误以为"分数变低"。
+    归一化到 0-100 后"分数"变成相对强度。md/html/飞书三处 renderer 统一调用本函数，
+    避免各写一套口径（新列穿 renderer 的老坑）。
+    """
+    s = pd.to_numeric(s, errors="coerce")
+    lo, hi = s.min(), s.max()
+    if pd.isna(lo) or not (hi > lo):
+        return pd.Series(0.0, index=s.index)
+    return (s - lo) / (hi - lo) * 100.0
 
 
 def _fmt_series(df: pd.DataFrame) -> pd.DataFrame:
@@ -46,6 +63,19 @@ def _fmt_series(df: pd.DataFrame) -> pd.DataFrame:
             else:
                 out[c] = s.map(lambda x: f.format(x) if pd.notna(x) else "—")
     return out
+
+
+def _cell(v) -> str:
+    """deep 表单元格：None/NaN → '—'（此前直接 str() 会渲染成 'nan'/'None'）。"""
+    if v is None:
+        return "—"
+    try:
+        f = float(v)
+        if f != f:
+            return "—"
+    except (TypeError, ValueError):
+        pass
+    return str(v)
 
 
 def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFrame | None = None) -> str:
@@ -96,13 +126,14 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
     lines += ["## Top 组合", ""]
     cols = [c for c in ["rank", "code", "name", "industry", "price", "pct",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
-                        "floatcap", "turnover", "score_adj", "score"] if c in top.columns]
+                        "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     header = "| " + " | ".join({"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
                                 "price": "现价", "pct": "今涨跌", "ret_60": "60日涨幅",
                                 "roe": "ROE%", "np_yoy": "净利同比", "gross_margin": "毛利率",
                                 "pe": "PE", "pb": "PB", "floatcap": "流通市值",
-                                "turnover": "换手", "score_adj": "精调分", "score": "因子分"}.get(c, c) for c in cols) + " |"
+                                "turnover": "换手", "score_adj_pct": "精调分(0-100)",
+                                "score_pct": "因子分(0-100)"}.get(c, c) for c in cols) + " |"
     sep = "|" + "---|" * len(cols)
     rows = [header, sep]
     for _, r in disp.iterrows():
@@ -119,7 +150,7 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
             lines.append("| " + " | ".join(dhead[c] for c in dcols) + " |")
             lines.append("|" + "---|" * len(dcols))
             for _, r in deep[dcols].iterrows():
-                lines.append("| " + " | ".join(str(r[c]) for c in dcols) + " |")
+                lines.append("| " + " | ".join(_cell(r[c]) for c in dcols) + " |")
             lines.append("")
     lines += ["",
         "---",
@@ -215,12 +246,13 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
 
     cols = [c for c in ["rank", "code", "name", "industry", "price", "pct",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
-                        "floatcap", "turnover", "score_adj", "score"] if c in top.columns]
+                        "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     heads = {"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
              "price": "现价", "pct": "今涨跌", "ret_60": "60日涨幅", "roe": "ROE%",
              "np_yoy": "净利同比", "gross_margin": "毛利率", "pe": "PE", "pb": "PB",
-             "floatcap": "流通市值", "turnover": "换手", "score_adj": "精调分", "score": "因子分"}
+             "floatcap": "流通市值", "turnover": "换手", "score_adj_pct": "精调分(0-100)",
+             "score_pct": "因子分(0-100)"}
     thead = "".join(f"<th>{heads.get(c, c)}</th>" for c in cols)
     trs = []
     for _, r in disp.iterrows():
@@ -239,7 +271,7 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
             dthead = "".join(f"<th>{dheads.get(c, c)}</th>" for c in dcols)
             dtrs = []
             for _, r in deep[dcols].iterrows():
-                dtrs.append("<tr>" + "".join(f"<td>{r[c]}</td>" for c in dcols) + "</tr>")
+                dtrs.append("<tr>" + "".join(f"<td>{_cell(r[c])}</td>" for c in dcols) + "</tr>")
             deep_html = f"""
 <div class="card">
   <h3>深度校验 <span class="tag">基本面 / 技术面 / 雷区</span></h3>
@@ -327,6 +359,13 @@ def write_reports(top: pd.DataFrame, meta: dict, backtest: dict, cfg: Config,
                   deep: pd.DataFrame | None = None, ai_text: str = "") -> dict[str, str]:
     os.makedirs(cfg.report_dir, exist_ok=True)
     os.makedirs(cfg.docs_dir, exist_ok=True)
+    # 0-100 相对强度分（展示层统一口径）：任何入口（run/_run_from_db/旧库缺列）
+    # 都先补 pct 列，md/html/飞书/JSON 读同一列，避免各写一套归一化。
+    top = top.copy()
+    if "score_adj" in top.columns:
+        top["score_adj_pct"] = norm_score(top["score_adj"])
+    if "score" in top.columns:
+        top["score_pct"] = norm_score(top["score"])
     md = render_markdown(top, meta, backtest, deep)
     html = render_html(top, meta, backtest, deep, ai_text)
     md_path = os.path.join(cfg.report_dir, "report.md")

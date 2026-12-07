@@ -97,6 +97,20 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
             cand["risk_pen"] = 0.0
         cand["score_adj"] = cand["score"] + cand["industry_adj"] + cand["fund_bonus"] \
             + cand["chip_adj"] + cand["pattern_adj"] - cand["risk_pen"]
+        # 2026-12 加成量级检查（权重 4.0→1.0 后离散加成 ÷4 重标度，防止加成主宰
+        # 排名）：加成绝对值总和 vs score 标准差。超过 1.5× 说明加成分量过高，
+        # 只警告不干预（用户据此调 config 的 *_BONUS 值）。
+        try:
+            tot = (cand["industry_adj"].abs() + cand["fund_bonus"].abs()
+                   + cand["chip_adj"].abs() + cand["pattern_adj"].abs()
+                   + cand["risk_pen"].abs()).median()
+            sd = float(cand["score"].std(ddof=0))
+            if sd > 0 and tot > 1.5 * sd:
+                print(f"      !! 深检加成中位数 {tot:.3f} 超过 score 标准差 {sd:.3f} 的 1.5×，"
+                      f"加成可能主宰排名（权重 2026-12 已 ÷4，请检查 *_BONUS 配置）",
+                      file=sys.stderr)
+        except Exception:
+            pass
     else:
         cand["fund_bonus"] = 0.0
         cand["risk_pen"] = 0.0

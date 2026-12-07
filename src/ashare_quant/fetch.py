@@ -51,10 +51,12 @@ FIELD_MAP = {
     "f26": "ipo_date",      # 上市日期 YYYYMMDD
     "f37": "roe",           # 净资产收益率(加权) %
     "f40": "revenue",       # 营业收入(元)
+    "f41": "revenue_yoy",   # 营业收入同比 %（最近季度，probe 确认）
     "f45": "net_profit",    # 净利润(元)
     "f46": "np_yoy",        # 净利润同比 %
     "f49": "gross_margin",  # 销售毛利率 %
     "f50": "total_assets",  # 总资产(元)
+    "f57": "debt",          # 资产负债率 %（最近季度，probe 确认）
     "f100": "industry",     # 所属行业
 }
 
@@ -327,6 +329,43 @@ def fetch_pool_closes(codes: list[str], beg: str, end: str,
         print(f"[kline] 熔断，覆盖 {len(out)}/{len(codes)} 只…", file=sys.stderr)
     finally:
         # 取消排队中未启动的任务；in-flight 的在进程退出时由 Python 兜底 join
+        ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def fetch_pool_turnovers(codes: list[str], beg: str, end: str,
+                         concurrency: int = 8, deadline: float | None = 240.0,
+                         window: int = 20) -> dict[str, float]:
+    """并发抓取一批股票的历史换手率 N 日均值。返回 {code: turnover_mean_pct}。
+
+    东财日 K 线 fields2 含 f61(换手率%)。与 fetch_pool_closes 同模式：
+    deadline 整体熔断、未启动任务取消、失败/退市股缺席（缺失 code 的流动性
+    因子在 compute_factors 里回退当日换手，再缺归 0 中性）。
+    """
+    import concurrent.futures as cf
+    out: dict[str, float] = {}
+    ex = cf.ThreadPoolExecutor(max_workers=concurrency)
+    try:
+        fut = {ex.submit(fetch_kline, c, beg, end): c for c in codes}
+        t0 = time.time()
+        remaining = (deadline - (time.time() - t0)) if deadline is not None else None
+        for f in cf.as_completed(fut, timeout=remaining):
+            c = fut[f]
+            try:
+                k = f.result()
+                if not k.empty and "turnover" in k.columns:
+                    s = pd.to_numeric(k["turnover"], errors="coerce").dropna().tail(window)
+                    if len(s) >= 5:
+                        out[c] = float(s.mean())
+            except Exception:
+                pass
+            if deadline is not None and (time.time() - t0) > deadline:
+                print(f"[turnover] 已达 {deadline:.0f}s 整体熔断，覆盖 {len(out)}/{len(codes)} 只，"
+                      f"其余走当日换手代理…", file=sys.stderr)
+                break
+    except cf.TimeoutError:
+        print(f"[turnover] 熔断，覆盖 {len(out)}/{len(codes)} 只…", file=sys.stderr)
+    finally:
         ex.shutdown(wait=False, cancel_futures=True)
     return out
 

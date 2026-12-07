@@ -19,9 +19,11 @@ import os
 import pandas as pd
 
 # 慢变列：东财快照有、新浪缺、且不随每日行情大变的字段
+# 2026-12 扩展：f41(营收同比) / f57(资产负债率) 是质量因子子因子，季度级慢变，
+# 东财通日随快照落盘，东财挂日回填，让五子因子质量在降级路径照样生效。
 SLOW_COLS = [
     "industry", "roe", "gross_margin", "np_yoy", "net_profit",
-    "total_assets", "revenue", "ipo_date",
+    "total_assets", "revenue", "ipo_date", "revenue_yoy", "debt",
 ]
 
 

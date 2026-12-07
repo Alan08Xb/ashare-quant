@@ -21,8 +21,8 @@ import pandas as pd
 from . import dailydb
 from .backtest import run_backtest
 from .config import Config
-from .factors import annualized_vol, compute_factors
-from .fetch import fetch_pool_closes, fetch_snapshot
+from .factors import annualized_vol, add_momentum_columns, compute_factors
+from .fetch import fetch_pool_closes, fetch_pool_turnovers, fetch_snapshot
 from .history import save_deep_snapshot, save_snapshot
 from .staticdb import save_static
 from .universe import clean_universe, industry_stats
@@ -137,6 +137,20 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
                                cfg.vol_concurrency, cfg.vol_kline_deadline)
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
+
+    # P1 动量结构（2026-12 接入主链路，此前只在 cli 降级路径生效）：用已抓 K 线
+    # 收盘补 ret_120/ret_20，动量 = ret_120 − w·ret_20（12-1 式剔近月反转）。
+    # 与 cli.add_momentum_columns 共用同一实现，保证主/降级口径一致。
+    uni = add_momentum_columns(uni, closes, cfg)
+
+    # 流动性因子数据：20 日换手率均值（东财 K 线 f61）。与波动率同为全市场
+    # 并行抓取 + deadline 熔断；部分覆盖时缺失 code 走当日换手代理/归 0。
+    turnovers = fetch_pool_turnovers(uni["code"].astype(str).tolist(), beg, end,
+                                     cfg.vol_concurrency, cfg.vol_kline_deadline,
+                                     window=cfg.liquidity_window)
+    uni["turnover20"] = uni["code"].astype(str).map(
+        lambda c: turnovers.get(str(c).zfill(6)))
+    print(f"      换手率20日均值覆盖 {len(turnovers)}/{len(uni)} 只")
 
     # 5) 打分（全市场一阶段因子表，归档回测口径）
     first_pass = compute_factors(uni, cfg, vol_map)
