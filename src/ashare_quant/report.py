@@ -328,7 +328,7 @@ def write_reports(top: pd.DataFrame, meta: dict, backtest: dict, cfg: Config,
     os.makedirs(cfg.report_dir, exist_ok=True)
     os.makedirs(cfg.docs_dir, exist_ok=True)
     md = render_markdown(top, meta, backtest, deep)
-    html = render_html(top, meta, backtest, deep)
+    html = render_html(top, meta, backtest, deep, ai_text)
     md_path = os.path.join(cfg.report_dir, "report.md")
     html_path = os.path.join(cfg.docs_dir, "index.html")
     json_path = os.path.join(cfg.report_dir, "latest.json")
