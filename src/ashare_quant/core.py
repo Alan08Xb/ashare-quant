@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import sys
 
 import pandas as pd
@@ -70,35 +71,87 @@ def deep_with_retry(candidates: pd.DataFrame, cfg: Config,
     return deep
 
 
+def _truthy(v) -> bool:
+    """安全布尔：None/NaN → False，numpy.bool_/bool → 原值。
+
+    不能写 `if v:` —— bool(nan)==True 会把"缺数据的行"判成硬雷区；也不能写
+    `v is True` —— 从 CSV 读回的布尔是 numpy.bool_，`is True` 恒为 False。
+    """
+    if v is None:
+        return False
+    try:
+        if pd.isna(v):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return bool(v)
+
+
+def select_top(cand: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    """按 score_adj 取 Top N，并施加单行业上限（组合约束）。
+
+    因子层的行业中性化只保证"行业内比较"，不限制组合里放多少只同行业票——旧版
+    Top50 曾出现 11 只银行（22%），等于一个隐性行业押注。这里在选股层加硬约束：
+    单行业最多 max(industry_cap_min, ceil(top_n × industry_cap_ratio)) 只，行业缺失的
+    股票不做限制（用 code 当独立桶）。约束后不足 top_n 时用剩余最高分补齐。
+    """
+    if cand.empty:
+        return cand
+    n = int(cfg.top_n)
+    ratio = float(getattr(cfg, "industry_cap_ratio", 0) or 0)
+    if ratio <= 0:
+        return cand.head(n)
+    cap = max(int(getattr(cfg, "industry_cap_min", 2)), math.ceil(n * ratio))
+    picks: list = []
+    counts: dict[str, int] = {}
+    for idx, row in cand.iterrows():
+        ind = str(row.get("industry", "")).strip()
+        if ind in ("", "nan", "None", "<NA>"):
+            key = f"__{row.get('code')}"      # 行业缺失：不参与行业约束
+        else:
+            key = ind
+        if counts.get(key, 0) >= cap:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        picks.append(idx)
+        if len(picks) >= n:
+            break
+    if len(picks) < n:                        # 行业太集中时用剩余最高分补齐
+        picked = set(picks)
+        picks += [i for i in cand.index if i not in picked][:n - len(picks)]
+    return cand.loc[picks]
+
+
 def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
     """把深检加成(基金/筹码/形态) + 行业加成合入精调分 score_adj，重新排名出 Top。
 
-    score 保留为纯因子分（价值/质量/动量/低波动），归档回测口径一致、可归因；
-    score_adj = 纯因子分 + 行业政策加成(f_industry) + 基金/筹码/形态深检加成。
+    score 保留为纯因子分（价值/质量/动量/低关注度），归档回测口径一致、可归因；
+    score_adj = 纯因子分 + 行业政策加成(f_industry) + 基金/筹码/形态深检加成 - 雷区惩罚。
     返回 (top, deep_disp)。深检部分失败/熔断时 deep 缺行，缺失 code 加成归 0。
     """
     cand = cand.copy()
     if not deep.empty:
         deep = deep.set_index("code")
-        cand["fund_bonus"] = cand["code"].astype(str).map(
-            lambda c: deep.loc[c, "fund_bonus"] if c in deep.index else 0.0)
-        cand["chip_adj"] = cand["code"].astype(str).map(
-            lambda c: deep.loc[c, "chip_adj"] if c in deep.index else 0.0)
-        cand["pattern_adj"] = cand["code"].astype(str).map(
-            lambda c: deep.loc[c, "pattern_adj"] if c in deep.index else 0.0)
+        def _map(col, default=0.0):
+            if col in deep.columns:
+                return cand["code"].astype(str).map(
+                    lambda c: deep.loc[c, col] if c in deep.index else default)
+            return pd.Series(default, index=cand.index)
+        cand["fund_bonus"] = _map("fund_bonus")
+        cand["chip_adj"] = _map("chip_adj").fillna(0.0)
+        cand["pattern_adj"] = _map("pattern_adj").fillna(0.0)
         cand["industry_adj"] = cand["f_industry"] if "f_industry" in cand.columns else 0.0
         # P0 雷区排序惩罚：硬雷区(商誉/存贷双高/质押高)扣 risk_penalty，把它压出榜单，
         # 与清洗层剔 ST/负净资产同口径。baostock 兜底深检(deep_bs)无 hard_risk 列 → 全 0。
         if "hard_risk" in deep.columns:
             cand["risk_pen"] = cand["code"].astype(str).map(
-                lambda c: (float(cfg.risk_penalty) if deep.loc[c, "hard_risk"] else 0.0)
+                lambda c: (float(cfg.risk_penalty) if _truthy(deep.loc[c, "hard_risk"]) else 0.0)
                 if c in deep.index else 0.0)
         else:
             cand["risk_pen"] = 0.0
         cand["score_adj"] = cand["score"] + cand["industry_adj"] + cand["fund_bonus"] \
             + cand["chip_adj"] + cand["pattern_adj"] - cand["risk_pen"]
-        # 2026-12 加成量级检查（权重 4.0→1.0 后离散加成 ÷4 重标度，防止加成主宰
-        # 排名）：加成绝对值总和 vs score 标准差。超过 1.5× 说明加成分量过高，
+        # 加成量级检查：加成绝对值总和 vs score 标准差。超过 1.5× 说明加成分量过高，
         # 只警告不干预（用户据此调 config 的 *_BONUS 值）。
         try:
             tot = (cand["industry_adj"].abs() + cand["fund_bonus"].abs()
@@ -107,17 +160,20 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
             sd = float(cand["score"].std(ddof=0))
             if sd > 0 and tot > 1.5 * sd:
                 print(f"      !! 深检加成中位数 {tot:.3f} 超过 score 标准差 {sd:.3f} 的 1.5×，"
-                      f"加成可能主宰排名（权重 2026-12 已 ÷4，请检查 *_BONUS 配置）",
+                      f"加成可能主宰排名（请检查 *_BONUS / RISK_PENALTY 配置）",
                       file=sys.stderr)
         except Exception:
             pass
     else:
         cand["fund_bonus"] = 0.0
+        cand["chip_adj"] = 0.0
+        cand["pattern_adj"] = 0.0
         cand["risk_pen"] = 0.0
-        cand["score_adj"] = cand["score"] + (cand["f_industry"] if "f_industry" in cand.columns else 0.0)
+        cand["industry_adj"] = cand["f_industry"] if "f_industry" in cand.columns else 0.0
+        cand["score_adj"] = cand["score"] + cand["industry_adj"]
     cand["rank"] = cand["score_adj"].rank(ascending=False, method="first")
     cand = cand.sort_values("rank")
-    top = cand.head(cfg.top_n)
+    top = select_top(cand, cfg)
     if not deep.empty:
         # 只取 deep 里真实存在的 code：深检部分失败/熔断时 deep 缺行，直接 .loc 会 KeyError
         deep_codes = [c for c in top["code"].astype(str) if c in deep.index]

@@ -370,6 +370,52 @@ def fetch_pool_turnovers(codes: list[str], beg: str, end: str,
     return out
 
 
+def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
+                           concurrency: int = 8, deadline: float | None = 240.0,
+                           window: int = 20) -> dict[str, dict]:
+    """一次抓取同时得到收盘价序列与 N 日换手均值：{code: {"close": Series, "turnover20": float}}。
+
+    为什么合并：波动率因子要 close、流动性因子要 turnover20，两者来自同一个 K 线接口。
+    旧实现调两次（fetch_pool_closes + fetch_pool_turnovers）= 全市场请求数翻倍、两套
+    deadline 各自熔断，还会出现"波动率全覆盖但换手率只覆盖一半"的半残状态。
+
+    容错沿用：整体 deadline 熔断（带 timeout 的 as_completed）、未启动任务取消、
+    单只失败只丢这一只；缺失 code 的因子在 factors.standardize 里归 0（中性）。
+    """
+    import concurrent.futures as cf
+    out: dict[str, dict] = {}
+    ex = cf.ThreadPoolExecutor(max_workers=concurrency)
+    try:
+        fut = {ex.submit(fetch_kline, c, beg, end): c for c in codes}
+        t0 = time.time()
+        remaining = (deadline - (time.time() - t0)) if deadline is not None else None
+        for f in cf.as_completed(fut, timeout=remaining):
+            c = fut[f]
+            try:
+                k = f.result()
+                if k.empty or "close" not in k.columns:
+                    continue
+                close = pd.to_numeric(k["close"], errors="coerce")
+                close.index = pd.to_datetime(k["date"], errors="coerce")
+                close = close.dropna()
+                s = pd.to_numeric(k.get("turnover"), errors="coerce").dropna().tail(window)
+                out[c] = {
+                    "close": close.sort_index(),
+                    "turnover20": float(s.mean()) if len(s) >= 5 else float("nan"),
+                }
+            except Exception:
+                pass
+            if deadline is not None and (time.time() - t0) > deadline:
+                print(f"[kline] 已达 {deadline:.0f}s 整体熔断，覆盖 {len(out)}/{len(codes)} 只，"
+                      f"其余走缺失中性…", file=sys.stderr)
+                break
+    except cf.TimeoutError:
+        print(f"[kline] 熔断，覆盖 {len(out)}/{len(codes)} 只…", file=sys.stderr)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
 def fetch_top_holders(code: str, size: int = 20) -> pd.DataFrame:
     """十大股东（含是否新进 HOLDER_NEW）。取多期用于比较新增。"""
     data = _get_json(F10_URL, {

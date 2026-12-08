@@ -26,7 +26,7 @@ import sys
 
 import requests
 
-from .config import Config
+from .config import Config, weights_label
 
 _SYSTEM = (
     "你是资深A股研究员。只依据给你的数据做判断，数据里没有的信息就说不确定，"
@@ -238,8 +238,8 @@ def _call_consistent(cfg: Config, prompt: str, view: str) -> str:
 
 
 def _header(meta: dict) -> str:
-    return (f"股票池：{meta.get('universe','')}；因子权重 价值/质量/动量/低波="
-            f"{meta.get('w_value')}/{meta.get('w_quality')}/{meta.get('w_momentum')}/{meta.get('w_lowvol')}；"
+    return (f"股票池：{meta.get('universe','')}；因子权重（目标方差占比）："
+            f"{weights_label(meta)}；"
             f"默认剔除板块：{meta.get('exclude_industry','无')}")
 
 

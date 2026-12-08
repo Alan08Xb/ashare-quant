@@ -9,9 +9,10 @@ import numbers
 import os
 import re
 
+import numpy as np
 import pandas as pd
 
-from .config import Config
+from .config import Config, health_label, weights_label
 
 FMT = {
     "rank": "int",
@@ -85,9 +86,9 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         f"# A股多因子选股 · {now}",
         "",
         f"> **股票池**：{meta.get('universe','')}  ",
-        f"> **因子权重**：价值 {meta.get('w_value')} / 质量 {meta.get('w_quality')} "
-        f"/ 动量 {meta.get('w_momentum')} / 低波动 {meta.get('w_lowvol')}  "
-        f"（市值中性化：{'开' if meta.get('size_neutral') else '关'}）",
+        f"> **因子权重**（目标方差占比）：{weights_label(meta)}  "
+        f"（市值中性化：{'开' if meta.get('size_neutral') else '关'} · 行业上限："
+        f"{meta.get('industry_cap') or 0:.0%}）",
         "",
     ]
     if meta.get("degraded"):
@@ -97,22 +98,30 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
             "",
         ]
     if bt.get("ok"):
+        status, reason = health_label(bt)
+        mark = {"fail": "🚨 因子方向存疑", "warn": "⚠️ 因子在拖后腿",
+                "review": "ℹ️ 样本不足", "ok": "✅ 因子方向正常"}.get(status, "")
+        if status != "ok":
+            lines += [f"> {mark}：{reason}", ""]
         lines += [
             "## 自我检验（基于已积累历史快照）",
             "",
-            "| 周期 | 分组均值收益(最高分-最低分) | RankIC | ICIR | 多头占优天数占比 |",
-            "|---|---|---|---|---|",
+            "| 周期 | 多头超额(vs等权) | 分组差(最高分-最低分) | RankIC | ICIR(非重叠) | 多头占优 | 换手 |",
+            "|---|---|---|---|---|---|---|",
         ]
         hz = bt.get("horizons", {})
         for n in sorted(hz, key=int):
             p = hz[n]
-            lines.append(f"| {n}日 | {p['spread_mean']:.2%} | {p['ic_mean']:.3f} | "
-                         f"{p['icir']:.2f} | {p['hit_rate']:.0%} |")
+            lines.append(f"| {n}日 | {p.get('excess_mean', float('nan')):+.2%} | "
+                         f"{p['spread_mean']:.2%} | {p['ic_mean']:.3f} | "
+                         f"{p.get('icir_nonoverlap', float('nan')):+.2f} | "
+                         f"{p['hit_rate']:.0%} | {p.get('turnover', float('nan')):.0%} |")
         lines += [
             "",
-            f"> 说明：用“后 N 个快照日收盘/当日收盘-1”近似 N 周期收益，衡量综合分对未来收益的预测力。",
-            f"> 按快照日近似（非交易日）：停牌/退市的股票会从快照序列中消失，导致其 fwd_N 实际跨过更多自然日。",
-            f"> 主周期 {bt.get('main_horizon')}日（持仓周期）。历史天数越少越不具统计意义；建议积累 60 个交易日后才参考。",
+            f"> 前向收益从**全市场收盘价面板**取（无幸存者偏差）；ICIR 用步长=周期 的非重叠采样，"
+            f"避免重叠窗口虚高；多头超额 = Top 组收益 − 全市场等权基准，A股不能做空，"
+            f"这个才是能落地的口径。主周期 {bt.get('main_horizon')}日（持仓周期）；"
+            f"历史天数越少越不具统计意义（健康度要求 ≥{bt.get('health_min_days', 20)} 天）。",
             "",
         ]
     else:
@@ -124,12 +133,13 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         ]
 
     lines += ["## Top 组合", ""]
-    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct",
+    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
                         "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     header = "| " + " | ".join({"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
-                                "price": "现价", "pct": "今涨跌", "ret_60": "60日涨幅",
+                                "price": "现价", "pct": "今涨跌", "limit_up": "涨停",
+                                "ret_60": "60日涨幅",
                                 "roe": "ROE%", "np_yoy": "净利同比", "gross_margin": "毛利率",
                                 "pe": "PE", "pb": "PB", "floatcap": "流通市值",
                                 "turnover": "换手", "score_adj_pct": "精调分(0-100)",
@@ -139,6 +149,12 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
     for _, r in disp.iterrows():
         rows.append("| " + " | ".join(str(r[c]) for c in cols) + " |")
     lines += rows
+    if "industry" in top.columns:
+        vc = top["industry"].value_counts().head(8)
+        if not vc.empty:
+            lines += ["", "### Top 行业分布", "",
+                      "> " + " · ".join(f"{k} ×{v}" for k, v in vc.items()),
+                      ""]
     lines += ["", "### 深度校验（基本面 / 技术面 / 雷区）", "",
               "> 建议标签是规则化归类，不是荐股；雷区类需自行再核对数据。", ""]
     if deep is not None and not deep.empty:
@@ -217,6 +233,19 @@ def _md_to_html(text: str) -> str:
     return "\n".join(out)
 
 
+def _health_html(bt: dict) -> str:
+    """策略健康度闸门的 HTML 提示条（fail/warn/review 才显示）。"""
+    status, reason = health_label(bt)
+    if status == "ok" or status == "unknown":
+        return ""
+    color = {"fail": "#e05b5b", "warn": "#e8c766", "review": "#9aa0ad"}.get(status, "#b58900")
+    mark = {"fail": "🚨 因子方向存疑", "warn": "⚠️ 因子在拖后腿",
+            "review": "ℹ️ 样本不足"}.get(status, "")
+    return (f'<div style="margin:10px 0;padding:10px 14px;border:1px solid {color};'
+            f'border-radius:10px;color:{color};font-size:13px;background:rgba(0,0,0,.15)">'
+            f"<b>{mark}</b>：{reason}</div>")
+
+
 def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFrame | None = None,
                 ai_text: str = "") -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -227,29 +256,31 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
             rows = []
             for n in sorted(hz, key=int):
                 p = hz[n]
-                rows.append(f"<tr><td>{n}日</td><td class=\"big\">{p['spread_mean']:.2%}</td>"
-                            f"<td>{p['ic_mean']:.3f}</td><td>{p['icir']:.2f}</td>"
-                            f"<td>{p['hit_rate']:.0%}</td><td>{p['valid_days']}天</td></tr>")
-            bt_html = f""""
+                rows.append(f"<tr><td>{n}日</td><td class=\"big\">{p.get('excess_mean', float('nan')):+.2%}</td>"
+                            f"<td>{p['spread_mean']:.2%}</td><td>{p['ic_mean']:.3f}</td>"
+                            f"<td>{p.get('icir_nonoverlap', float('nan')):+.2f}</td>"
+                            f"<td>{p['hit_rate']:.0%}</td><td>{p.get('turnover', float('nan')):.0%}</td>"
+                            f"<td>{p['valid_days']}天</td></tr>")
+            bt_html = f"""
             <div class="card">
-              <h3>自我检验 <span class="tag">历史 {bt.get('days')} 个交易日 · 主周期 {bt.get('main_horizon')}日</span></h3>
+              <h3>自我检验 <span class="tag">历史 {bt.get('days')} 个交易日 · 主周期 {bt.get('main_horizon')}日 · 前向收益取价格面板</span></h3>
               <table class="bt">
-                <tr><th>周期</th><th>分组收益(最高分−最低分)</th><th>RankIC</th><th>ICIR</th><th>多头占优占比</th><th>样本天数</th></tr>
+                <tr><th>周期</th><th>多头超额(vs等权)</th><th>分组差</th><th>RankIC</th><th>ICIR(非重叠)</th><th>多头占优</th><th>换手</th><th>样本</th></tr>
                 {''.join(rows)}
               </table>
-              <p class="hint">后 N 个快照日收盘/当日收盘−1 近似收益（非交易日：停牌/退市股会跨更多自然日）· 分数越高后续收益是否越高，数据自己说话。积累 60 个交易日后才有统计意义。</p>
+              <p class="hint">多头超额 = Top 组收益 − 全市场等权基准（A股不能做空，看这个不看多空差）；ICIR 非重叠采样防重叠窗口虚高。积累 60 个交易日后才有统计意义。</p>
             </div>"""
     else:
         bt_html = f"""
         <div class="card"><h3>自我检验</h3>
         <p class="hint">历史快照尚不足（{bt.get('days',0)} 个交易日），继续每日运行会自动积累后开始回测。</p></div>"""
 
-    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct",
+    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
                         "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     heads = {"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
-             "price": "现价", "pct": "今涨跌", "ret_60": "60日涨幅", "roe": "ROE%",
+             "price": "现价", "pct": "今涨跌", "limit_up": "涨停", "ret_60": "60日涨幅", "roe": "ROE%",
              "np_yoy": "净利同比", "gross_margin": "毛利率", "pe": "PE", "pb": "PB",
              "floatcap": "流通市值", "turnover": "换手", "score_adj_pct": "精调分(0-100)",
              "score_pct": "因子分(0-100)"}
@@ -321,10 +352,13 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
 <div class="meta">
   <span>股票池：{meta.get('universe','')}</span>
   <span>市值中性化：{'开' if meta.get('size_neutral') else '关'}</span>
-  <span>权重 价值{meta.get('w_value')} 质量{meta.get('w_quality')} 动量{meta.get('w_momentum')} 低波{meta.get('w_lowvol')}</span>
+  <span>权重（目标方差占比）：{weights_label(meta)}</span>
+  <span>行业上限：{meta.get('industry_cap') or 0:.0%}</span>
   {'<div class="warn">⚠️ 今日东财接口异常，数据已降级（新浪源）：行业/动量等字段缺失，综合分不具可比性，深度校验可能缺失，仅供参考。</div>' if meta.get('degraded') else ''}
 </div>
 {bt_html}
+{_health_html(bt)}
+
 <div class="card">
   <h3>Top 组合</h3>
   <div style="overflow-x:auto"><table><thead><tr>{thead}</tr></thead>
@@ -366,6 +400,14 @@ def write_reports(top: pd.DataFrame, meta: dict, backtest: dict, cfg: Config,
         top["score_adj_pct"] = norm_score(top["score_adj"])
     if "score" in top.columns:
         top["score_pct"] = norm_score(top["score"])
+    # 涨停标注（不剔除，只提示不可买）：深/沪主板 10%，创业/科创 20%，北交所 30%
+    if {"code", "pct"}.issubset(top.columns):
+        code = top["code"].astype(str)
+        pct = pd.to_numeric(top["pct"], errors="coerce")
+        gem_star = code.str.startswith(("300", "301", "688", "689"))
+        bj = code.str.match(r"^(43|83|87|92)\d{4}$")
+        lim = np.where(gem_star, 19.5, np.where(bj, 29.5, 9.8))
+        top["limit_up"] = np.where((lim - pct) <= 0.3, "封板", "")
     md = render_markdown(top, meta, backtest, deep)
     html = render_html(top, meta, backtest, deep, ai_text)
     md_path = os.path.join(cfg.report_dir, "report.md")

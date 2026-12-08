@@ -472,33 +472,56 @@ def buy_zone(k: pd.DataFrame, chip: dict) -> dict:
             "main_cost": round(float(main_cost), 2) if pd.notna(main_cost) else None}
 
 
-def chip_adjust(d: dict, cfg: Config) -> float:
-    """筹码位置对综合分的调整（应用“主力浮盈→接盘风险 / 主力浮盈小→机会”逻辑）。
+def chip_parts(d: dict, cfg: Config) -> tuple[float, float]:
+    """筹码位置的 (加分, 惩罚) 两个分量（分开返回，供打分与徽章打标共用）。
 
-    负数=追高/接盘风险(减分)，正数=贴近成本且基本面好的机会(加分)。
-    新增：筹码高度集中(conc90<阈值) + 基本面好 → 主力锁仓、抛压小 → 加分。
+    加法项（基本面好时）：贴成本 +chip_bonus、超跌 +chip_bonus_dip、筹码集中 +chip_bonus_conc；
+    惩罚项：价格远高于筹码成本线 / 获利盘过高 → 追高接盘风险。
+    两者量纲必须一致（2026-12 修：惩罚此前硬编码在旧 4.0 量纲，上限 2.0 = 加分上限
+    0.25 的 8 倍，等于"追高即一票否决"）。现在斜率/上限都由 config 标定。
     """
     dev, profit = d.get("close_vs_cost"), d.get("profit")
     if not d.get("chip_ok") or pd.isna(dev) or pd.isna(profit):
-        return 0.0
+        return 0.0, 0.0
     pen = 0.0
     # 追高惩罚：价格远高于筹码成本线 → 大多数持仓者浮盈巨大 → 抛压/接盘风险
     if dev > cfg.chip_pen_dev:
-        pen += min((dev - cfg.chip_pen_dev) * 2.0, 2.0)
+        pen += min((dev - cfg.chip_pen_dev) * float(cfg.chip_pen_slope),
+                   float(cfg.chip_pen_cap))
     # 获利盘过高（>85% 浮盈）→ 主力随时兑现
     if profit > cfg.chip_pen_profit:
-        pen += min((profit - cfg.chip_pen_profit) * 2.0, 1.0)
+        pen += min((profit - cfg.chip_pen_profit) * float(cfg.chip_pen_profit_slope),
+                   float(cfg.chip_pen_profit_cap))
     # 低位机会：基本面好 且 价格贴近成本线(主力浮盈小) → 抛压小、机会大
     qok = quality_ok(d, cfg)
     bonus = 0.0
     if qok and -cfg.chip_bonus_dev <= dev <= cfg.chip_bonus_dev and 0.15 <= profit <= 0.75:
-        bonus = cfg.chip_bonus
+        bonus = float(cfg.chip_bonus)
     elif qok and dev < -cfg.chip_bonus_dev and profit <= 0.35:
-        bonus = cfg.chip_bonus_dip   # 主力明显浮亏 + 基本面好 → 超跌机会
+        bonus = float(cfg.chip_bonus_dip)   # 主力明显浮亏 + 基本面好 → 超跌机会
     # 筹码高度集中 + 基本面好 → 主力锁仓、抛压小
     c90 = d.get("conc90")
     if qok and c90 is not None and c90 == c90 and c90 < cfg.chip_conc_tight:
         bonus += float(cfg.chip_bonus_conc)
+    return float(bonus), float(pen)
+
+
+def chip_tag(adj: float, cfg: Config) -> str:
+    """筹码打标：贴成本（加分够显著）/ 追高（有惩罚），供徽章与 deepbt 分组用。
+
+    2026-12 修：此前徽章与 deepbt 都用 chip_adj>=0.4 / <=-0.4 判定，而 ÷4 重标度后
+    加分上限只有 0.25 —— "贴成本"分组永远 n=0（死代码）。现在阈值来自 config。
+    """
+    if adj >= float(cfg.chip_tag_bonus):
+        return "贴成本"
+    if adj < 0:
+        return "追高"
+    return ""
+
+
+def chip_adjust(d: dict, cfg: Config) -> float:
+    """筹码位置对综合分的调整（净额 = 加分 − 惩罚），保留旧接口。"""
+    bonus, pen = chip_parts(d, cfg)
     return bonus - pen
 
 
@@ -659,6 +682,7 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
             # 回踩年线/平台突破高度相关，同时命中偏少；加分封顶 1×，避免叠加高估。
             d["pattern_adj"] = float(cfg.pattern_bonus if (pat_yearly or pat_platform) else 0.0)
             d["chip_adj"] = chip_adjust(d, cfg)
+            d["chip_tag"] = chip_tag(d["chip_adj"], cfg)
             badges, rec, hard_risk = _badges(d, cfg)
             d["hard_risk"] = hard_risk   # 供 apply_deep_adj 对硬雷区做排序惩罚(压出榜单)
             if fh.get("falling"):
@@ -667,9 +691,9 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
                 badges.insert(0, "大基金增持✓")
             elif fh.get("hold"):
                 badges.insert(0, "大基金持有")
-            if d["chip_adj"] >= 0.4:
+            if chip_tag(d["chip_adj"], cfg) == "贴成本":
                 badges.append("贴近成本·主力浮盈小✓")
-            elif d["chip_adj"] <= -0.4:
+            elif d["chip_adj"] < 0:
                 badges.append("追高·接盘风险⚠")
             d["badges"] = " | ".join(badges) if badges else "数据不足"
             d["rec"] = rec

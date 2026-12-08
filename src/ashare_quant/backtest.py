@@ -1,14 +1,21 @@
 """滚动回测 / 因子有效性检验。
 
-基于每天存下的历史快照，用“后 N 个快照日收盘/当日收盘-1”近似 N 周期收益，
-对综合分做分位组合 + RankIC 检验。这是工具自我验证的核心：
-分数越高，后续收益是否真越高，数据会自己说话。
+这是工具自我验证的核心：分数越高，后续收益是否真越高，数据会自己说话。
 
-升级（多周期回看）：不再只看次日，而是同时输出
-1/5/20/60 个快照日的分位差、RankIC、ICIR、多头占优占比，帮助判断：
-  短期(1日)：验证是否只是隔夜反转；
-  中期(20日)：选股工具真正关心的持仓周期；
-并保留旧字段 (spread_mean/ic_mean/icir/hit_rate) 给报告/飞书用，主周期取 20 日。
+2026-12 方法论修正（原实现的四个硬伤）：
+1. **幸存者偏差**：前向收益原先从"当日清洗后的股票池"里 shift(-N) 取，被 ST/停牌/
+   成交额不达标挤出去的票没有 fwd 收益（而"挤出去"与"之后下跌"高度相关），底部组
+   被系统性删掉 → IC 偏高。现在前向收益一律从**全市场收盘价面板** panel_<day>.csv
+   取（未清洗），池子只决定"当日打分横截面"，不决定收益能否观测。
+2. **重叠窗口**：5/20 日 horizon 用日频快照算 IC，序列强自相关，ICIR 被高估约 √N 倍。
+   现在同时给"全样本 IC（描述）"和"步长 n 的非重叠 IC + t 值（推断）"。
+3. **多空 spread 对不能做空的用户无意义**：A股无法做空 Q1，且多空差里混着风格落差。
+   现在主指标改为**多头组相对全市场等权基准的超额**（long-excess），多空差降为参考。
+4. **成本假设偏乐观**：只扣一次 2×0.15%，没有换手估算。现在输出 Top 组换手率与
+   多档成本（0/10/15/25/40 bp）下的超额，让成本敏感性可见。
+
+同时：回测用**当前权重从 f_* 重算 score**（存档里 f_* 列齐全），而不是读存档的死列——
+权重一改，历史 score 就是旧口径的化石；重算后不同天的分数才可比。
 """
 
 from __future__ import annotations
@@ -17,22 +24,69 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .history import load_history
+from .factors import score_exposure, weight_fingerprint
+from .history import load_history, load_panel
 
 # 回测周期（单位：快照日，即历史快照序列上的位置差）
 HORIZONS = (1, 5, 20, 60)
 
+FACTORS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity", "f_lowrisk")
 
-FACTORS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity")
+
+def recompute_score(h: pd.DataFrame, cfg: Config) -> tuple[pd.Series, str]:
+    """用当前权重从存档的 f_* 列重算综合分；列不全时回退存档 score。
+
+    存档 score 是"当时那套权重"算的，权重改一次它就不能再和新的混算 IC。
+    """
+    exp = score_exposure(cfg)
+    cols = [c for c in exp if c in h.columns and exp[c] > 0]
+    if not cols:
+        return pd.to_numeric(h.get("score"), errors="coerce"), "stored"
+    total = sum(exp[c] for c in cols)
+    s = pd.Series(0.0, index=h.index, dtype=float)
+    for c in cols:
+        s = s + (exp[c] / total) * pd.to_numeric(h[c], errors="coerce").fillna(0.0)
+    return s, "recomputed"
 
 
-def _forward_returns(h: pd.DataFrame) -> pd.DataFrame:
+def _panel_forward(h: pd.DataFrame, panel: pd.DataFrame) -> pd.DataFrame:
+    """从价格面板取前向收益（修幸存者偏差）。
+
+    面板是宽表 index=YYYYMMDD、columns=code。停牌日 panel 缺价格 → 先 ffill(20) 用
+    停牌前最后收盘（估值连续），再 shift(-N) 取第 N 个快照日。
+    """
+    p = panel.copy()
+    p.index = pd.to_datetime(p.index.astype(str), format="%Y%m%d", errors="coerce")
+    p = p[~p.index.isna()].sort_index()
+    p.columns = p.columns.astype(str).str.zfill(6)
+    p = p.ffill(limit=20)
+    # h 的日期列可能是字符串（测试直传）——统一按 %Y%m%d 解析（pandas 2.x 对 8 位
+    # 整数串会误按纳秒纪元解析成 1970 年）
+    from .history import _parse_date_col
+    dates = _parse_date_col(pd.Series(h["date"].values)).dt.normalize()
+    codes = h["code"].astype(str).str.zfill(6)
+    mi = pd.MultiIndex.from_arrays([dates, codes])
+    price_now = pd.to_numeric(h["price"], errors="coerce").to_numpy(dtype=float)
+    for n in HORIZONS:
+        sh = p.shift(-n)
+        # 新 pandas 的 stack 不再支持 dropna 参数（NA 行本来就保留），直接 stack
+        long = sh.stack()
+        vals = pd.to_numeric(long.reindex(mi), errors="coerce").to_numpy(dtype=float)
+        h[f"fwd_{n}"] = vals / price_now - 1.0
+    return h
+
+
+def _forward_returns(h: pd.DataFrame, panel: pd.DataFrame | None = None) -> pd.DataFrame:
     """为每个 (date, code) 计算到未来第 N 个快照日的区间收益。
 
-    对同一 code 用快照序列 shift(-N) 取后 N 个快照日的收盘，做“后 N 日/当日-1”；
-    跨多日折算以快照数计，不依赖自然日（长假/停牌会自动顺延）。
+    有价格面板 → 从面板取（无幸存者偏差）；无面板（旧存档）→ 回退按当日池序列 shift。
     """
     h = h.sort_values(["code", "date"]).copy()
+    if panel is not None and not panel.empty:
+        try:
+            return _panel_forward(h, panel)
+        except Exception:
+            pass
     g = h.groupby("code", group_keys=False)
     for n in HORIZONS:
         h[f"fwd_{n}"] = g["price"].shift(-n) / h["price"] - 1.0
@@ -40,75 +94,140 @@ def _forward_returns(h: pd.DataFrame) -> pd.DataFrame:
 
 
 def per_factor_ic(h: pd.DataFrame) -> dict:
-    """单因子 IC 分解（2026-12）：每个纯因子分对未来 N 日收益的 RankIC / ICIR。
+    """单因子 IC 分解：每个因子的横截面 RankIC / ICIR，步长=horizon（非重叠）。
 
-    用途：①识别"帮倒忙"的因子（如 A股短周期反转下裸 60 日动量可能负 IC）；
-    ②攒够 ~60 日后作为 IC/IR 滚动加权的输入。样本不足的周期自动跳过。
+    用途：①识别"帮倒忙"的因子；②攒够 ~60 日后作为 IC/IR 滚动加权的输入。
+    ICIR 用**非重叠采样**（每 n 个快照日取一次）：日频重叠窗口的自相关会让 ICIR
+    虚高约 √n 倍，直接拿来做因子加权等于放大噪声。
     """
     out: dict[str, dict] = {}
     for f in FACTORS:
         if f not in h.columns:
             continue
-        rows: list[float] = []
         for n in HORIZONS:
             fwd = f"fwd_{n}"
+            if fwd not in h.columns:
+                continue
             ics = []
             for _, grp in h.groupby("date"):
                 g = grp.dropna(subset=[f, fwd])
                 if len(g) < 50 or g[f].nunique() < 4:
                     continue
                 ics.append(g[f].corr(g[fwd], method="spearman"))
-            if len(ics) >= 3:
-                ic = pd.Series(ics, dtype=float)
-                out.setdefault(f, {})[str(n)] = {
-                    "ic_mean": float(ic.mean()),
-                    "icir": float(ic.mean() / ic.std(ddof=0)) if ic.std(ddof=0) > 0 else float("nan"),
-                    "days": len(ics),
-                }
+            if len(ics) < 3:
+                continue
+            sub = pd.Series(ics, dtype=float).iloc[::max(1, int(n))]
+            out.setdefault(f, {})[str(n)] = {
+                "ic_mean": float(pd.Series(ics, dtype=float).mean()),
+                "icir": float(sub.mean() / sub.std(ddof=0))
+                if len(sub) > 2 and sub.std(ddof=0) > 0 else float("nan"),
+                "n_nonoverlap": int(len(sub)),
+                "days": len(ics),
+            }
     return out
 
 
+def _health(bt: dict, cfg: Config) -> dict:
+    """策略健康度闸门：历史太短只提示；主周期 IC 为负且多头占优不足 → 红条警告。"""
+    if not bt.get("ok"):
+        return {"status": "unknown",
+                "reason": f"历史快照不足（{bt.get('days', 0)} 个交易日），继续积累后再生效。"}
+    days = int(bt.get("days", 0))
+    if days < int(cfg.health_min_days):
+        return {"status": "review",
+                "reason": f"仅 {days} 个交易日历史（<{cfg.health_min_days}），统计不具意义，仅供观察。"}
+    m = (bt.get("horizons") or {}).get(str(bt.get("main_horizon")))
+    if not m:
+        return {"status": "review", "reason": "主周期样本不足。"}
+    ic = float(m.get("ic_mean") or 0.0)
+    hit = float(m.get("hit_rate") or 0.0)
+    excess = float(m.get("excess_mean") or 0.0)
+    if ic < 0 and hit < cfg.health_hit_warn:
+        return {"status": "fail",
+                "reason": (f"主周期 {bt.get('main_horizon')}日 RankIC={ic:+.3f}、多头占优 "
+                           f"{hit:.0%}、相对基准超额 {excess:+.2%} —— 因子方向存疑，"
+                           f"请勿据此下单，先按报告的分因子 IC 排查哪一环在帮倒忙。")}
+    if ic < 0 or excess < 0:
+        return {"status": "warn",
+                "reason": (f"主周期 RankIC={ic:+.3f}、相对基准超额 {excess:+.2%}，"
+                           f"有因子在拖后腿，参考分因子 IC 表。")}
+    return {"status": "ok", "reason": f"主周期 RankIC={ic:+.3f}、相对基准超额 {excess:+.2%}。"}
+
+
 def run_backtest(cfg: Config) -> dict:
-    """对已积累的历史快照做多周期分位 + IC 检验。历史不足时返回空报告。"""
+    """对已积累的历史快照做多周期 IC + 分位 + 多头超额检验。历史不足时返回空报告。"""
     h = load_history(cfg)
     if h.empty or h["date"].nunique() < 3:
-        return {"ok": False, "days": 0}
+        return {"ok": False, "days": int(h["date"].nunique()) if not h.empty else 0}
 
-    h = _forward_returns(h)
-    cost = cfg.bt_cost_per_side          # 单边交易成本近似（默认 0.15%）
-    per = {}
+    h = h.drop_duplicates(subset=["date", "code"]).copy()
+    try:
+        panel = load_panel(cfg)
+    except Exception:
+        panel = pd.DataFrame()
+    h = _forward_returns(h, panel)
+    h["score_use"], score_src = recompute_score(h, cfg)
+    cost = float(cfg.bt_cost_per_side)
+    cost_levels = tuple(getattr(cfg, "bt_cost_levels", (0.0, cost)))
+
+    per: dict[int, dict] = {}
     for n in HORIZONS:
         fwd = f"fwd_{n}"
-        out_rows, ic_rows = [], []
+        if fwd not in h.columns:
+            continue
+        rows, ics, q5_sets = [], [], []
         for day, grp in h.groupby("date"):
-            g = grp.dropna(subset=["score", fwd])
+            g = grp.dropna(subset=["score_use", fwd])
             if len(g) < 50:
                 continue
-            g = g.copy()
-            g["q5"] = pd.qcut(g["score"].rank(method="first"), 5, labels=[1, 2, 3, 4, 5])
+            g = g.assign(q5=pd.qcut(g["score_use"].rank(method="first"), 5,
+                                    labels=[1, 2, 3, 4, 5]))
             q = g.groupby("q5", observed=True)[fwd].mean()
             top, bot = q.get(5, np.nan), q.get(1, np.nan)
+            bench = float(g[fwd].mean())
             spread = (top - bot) if (pd.notna(top) and pd.notna(bot)) else np.nan
-            # 2026-12：扣 2×单边成本（Q5 买入一边、Q1 做空一边，20 日持仓近似一次
-            # 买卖）。近似值，非真实净值，报告注明。
-            spread_net = spread - 2 * cost if pd.notna(spread) else np.nan
-            out_rows.append({"top": top, "bottom": bot,
-                             "spread": spread, "spread_net": spread_net})
-            if g["score"].nunique() > 3:
-                ic_rows.append(g["score"].corr(g[fwd], method="spearman"))
-        res = pd.DataFrame(out_rows)
-        if not res.empty:
-            ic = pd.Series(ic_rows, dtype=float)
-            per[n] = {
-                "valid_days": int(len(res)),
-                "top_mean": res["top"].mean(),
-                "bottom_mean": res["bottom"].mean(),
-                "spread_mean": res["spread"].mean(),
-                "spread_net_mean": res["spread_net"].mean(),
-                "ic_mean": ic.mean(),
-                "icir": (ic.mean() / ic.std(ddof=0)) if len(ic) > 2 and ic.std(ddof=0) > 0 else float("nan"),
-                "hit_rate": (res["spread"] > 0).mean(),
-            }
+            rows.append({"top": top, "bottom": bot, "spread": spread,
+                         "spread_net": spread - 2 * cost if pd.notna(spread) else np.nan,
+                         "bench": bench,
+                         "excess": (top - bench) if pd.notna(top) else np.nan})
+            if g["score_use"].nunique() > 3:
+                ics.append(g["score_use"].corr(g[fwd], method="spearman"))
+            q5_sets.append(set(g.loc[g["q5"] == 5, "code"].astype(str)))
+        res = pd.DataFrame(rows)
+        if res.empty:
+            continue
+        ic_all = pd.Series(ics, dtype=float)
+        step = max(1, int(n))
+        ic_sub = ic_all.iloc[::step]
+        icir_nw = (ic_sub.mean() / ic_sub.std(ddof=0)
+                   if len(ic_sub) > 2 and ic_sub.std(ddof=0) > 0 else float("nan"))
+        t_stat = (ic_sub.mean() / (ic_sub.std(ddof=0) / np.sqrt(len(ic_sub)))
+                  if len(ic_sub) > 2 and ic_sub.std(ddof=0) > 0 else float("nan"))
+        # 换手率：相邻两次评估的 Top 组名单替换比例
+        turns = []
+        for a, b in zip(q5_sets, q5_sets[1:]):
+            if a and b:
+                turns.append(1.0 - len(a & b) / max(len(a), len(b)))
+        excess = float(res["excess"].mean())
+        per[n] = {
+            "valid_days": int(len(res)),
+            "top_mean": float(res["top"].mean()),
+            "bottom_mean": float(res["bottom"].mean()),
+            "spread_mean": float(res["spread"].mean()),
+            "spread_net_mean": float(res["spread_net"].mean()),
+            "bench_mean": float(res["bench"].mean()),
+            "excess_mean": excess,
+            "excess_net": excess - 2 * cost,
+            "turnover": float(np.mean(turns)) if turns else float("nan"),
+            "ic_mean": float(ic_all.mean()),
+            "icir": float(ic_all.mean() / ic_all.std(ddof=0))
+            if len(ic_all) > 2 and ic_all.std(ddof=0) > 0 else float("nan"),
+            "icir_nonoverlap": float(icir_nw),
+            "t_stat": float(t_stat),
+            "n_nonoverlap": int(len(ic_sub)),
+            "hit_rate": float((res["spread"] > 0).mean()),
+            "excess_hit": float((res["excess"] > 0).mean()),
+        }
 
     if not per:
         return {"ok": False, "days": int(h["date"].nunique())}
@@ -116,20 +235,28 @@ def run_backtest(cfg: Config) -> dict:
     # 主指标：优先 20 日周期（持仓周期），次选 5 日、60 日、1 日
     main_n = next((n for n in (20, 5, 60, 1) if n in per), 20)
     main = per[main_n]
-    return {
+    out = {
         "ok": True,
         "days": int(h["date"].nunique()),
         "horizons": {str(k): v for k, v in per.items()},
         "main_horizon": main_n,
-        "per_factor_ic": per_factor_ic(h),      # 2026-12：单因子 IC 分解
+        "per_factor_ic": per_factor_ic(h),
         "cost_per_side": cost,
+        "cost_levels": [{"cost": c, "excess_net": main["excess_mean"] - 2 * c}
+                        for c in cost_levels],
+        "score_src": score_src,
+        "wfp": weight_fingerprint(cfg),
+        "fwd_src": "panel" if (panel is not None and not panel.empty) else "pool",
         # 兼容旧字段：报告/飞书读这些
         "valid_days": main["valid_days"],
-        "n_cross": int(len(h) / h["date"].nunique()),
+        "n_cross": int(len(h) / max(1, h["date"].nunique())),
         "top_mean": main["top_mean"],
         "bottom_mean": main["bottom_mean"],
         "spread_mean": main["spread_mean"],
         "ic_mean": main["ic_mean"],
         "icir": main["icir"],
         "hit_rate": main["hit_rate"],
+        "excess_mean": main["excess_mean"],
     }
+    out["health"] = _health(out, cfg)
+    return out

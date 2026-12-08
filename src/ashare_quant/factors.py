@@ -1,11 +1,29 @@
-"""因子计算：去极值 + 标准化 + 市值中性化。"""
+"""因子计算：去极值 → 中性化（回归残差）→ 秩正态化 → 加权合成。
+
+处理顺序（2026-12 修正）：
+    winsorize(2.5σ) → neutralize(OLS 残差: 1 + log 流通市值 + 行业哑变量)
+    → rank_zscore（秩正态化，输出按构造为单位 sd）→ score = Σ sqrt(target_i)·f_i
+
+为什么是这个顺序：
+- 旧顺序 winsorize → rank_z → 行业/市值桶去均值：秩变换的"均匀分位"被后面的
+  groupby demean 破坏（尾部又被拉回长尾），且中性化后各因子 sd 掉到 0.69~0.87
+  不齐 —— 实测权重 0.40 的质量因子吃掉综合分 63% 的方差，动量只占 10%，
+  名义五因子实际是"质量单因子"。
+- 现在先把中性化做干净（连续市值回归残差，替代 5 分位桶内去均值），再秩正态化，
+  输出天然单位 sd，于是"权重 = 目标方差占比"的语义成立（exposure = sqrt(target)）。
+"""
 
 from __future__ import annotations
+
+import hashlib
 
 import numpy as np
 import pandas as pd
 
 from .config import Config
+
+# 五个可加权因子列（merge_lowrisk=False 时低波/低换手各自成一个槽位）
+FACTOR_COLS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity")
 
 
 def annualized_vol(close: pd.Series, days: int = 60, annualize: float = 252.0) -> float:
@@ -46,8 +64,7 @@ def rank_zscore(s: pd.Series) -> pd.Series:
     """秩正态化（inverse normal transform）：横截面分位 → 正态反函数。
 
     抗肥尾：z-score 对 320% 极端涨幅会给 +4.3σ（峰度 3.7），秩变换把分布拉回
-    近似正态（峰度≈0），动量方差贡献实测 30.4%→20%、质量 28.7%→42.3%——
-    权重是标称值，分布形状才是实际影响力；秩变换让标称权重恢复真实含义。
+    近似正态（峰度≈0），输出按构造为单位 sd——这是"权重=方差占比"成立的前提。
     """
     from scipy.stats import norm
     s = s.astype(float)
@@ -59,154 +76,104 @@ def rank_zscore(s: pd.Series) -> pd.Series:
     return pd.Series(norm.ppf(u), index=s.index)
 
 
-def _raw_value(df: pd.DataFrame) -> pd.Series:
-    """价值因子：账面市值比 + 盈利收益率，二者取可用者的平均。"""
-    idx = df.index
-    btob = np.where(df["pb"] > 0, 1.0 / df["pb"], np.nan)
-    # 盈利收益率 = net_profit(f45, 东财 TTM 口径)/总市值。
-    # net_profit<=0 时视为无盈利收益(=0, 而非 NaN)：避免"低PB但亏损"的价值陷阱票
-    # 退化成只看 1/PB 而排进前排——亏损股不该因 PB 低就被当"便宜"。
-    etop = np.where(df["mktcap"] > 0,
-                    np.where(df["net_profit"] > 0, df["net_profit"] / df["mktcap"], 0.0),
-                    np.nan)
-    zv = pd.Series(btob, index=idx)
-    ze = pd.Series(etop, index=idx)
-    zv = zscore(winsorize(zv)).replace([np.inf, -np.inf], np.nan)
-    ze = zscore(winsorize(ze)).replace([np.inf, -np.inf], np.nan)
-    val = pd.concat([zv, ze], axis=1).mean(axis=1, skipna=True)
-    return val.fillna(0.0)
+def _num_col(df: pd.DataFrame, name: str) -> pd.Series:
+    """取数值列；缺列返回全 NaN Series（不抛错）。"""
+    if name in df.columns:
+        return pd.to_numeric(df[name], errors="coerce")
+    return pd.Series(np.nan, index=df.index, dtype=float)
 
 
-def _raw_quality(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
-    """质量因子：ROE + 毛利率 + 净利同比 + 营收同比 + 资产负债率(负)，可用者加权。
+# ---------------- 中性化（回归残差） ----------------
 
-    子因子权重来自 cfg.quality_w（默认 1:1:1:0.5:0.5），对存在的列归一化后
-    加权平均。负债率方向为负（低负债质地好）。列缺失自动跳过——东财快照
-    新加 f41(营收同比)/f57(资产负债率) 后五子因子齐，旧快照/新浪源缺列时
-    自动退化为三子因子，不崩。
+def _size_series(df: pd.DataFrame) -> pd.Series | None:
+    """规模代理：优先流通市值（总市值受限售股扭曲），缺失再回退总市值。"""
+    for c in ("floatcap", "mktcap"):
+        s = _num_col(df, c)
+        if (s > 0).sum() >= 30:
+            return s
+    return None
+
+
+def _industry_series(df: pd.DataFrame) -> pd.Series | None:
+    """行业列 → 清洗后的 Series（空串/nan 视为缺失）。"""
+    if "industry" not in df.columns:
+        return None
+    ind = df["industry"].astype(str).str.strip()
+    return ind.where(~ind.isin(["", "nan", "None", "<NA>"]))
+
+
+def _design_matrix(df: pd.DataFrame, cfg: Config) -> np.ndarray | None:
+    """中性化设计矩阵：[1, log(流通市值), 行业哑变量…]；无可用列返回 None。"""
+    n = len(df)
+    cols: list[np.ndarray] = []
+    if cfg.size_neutral:
+        sz = _size_series(df)
+        if sz is not None:
+            lc = np.log(sz.where(sz > 0))
+            med = lc.median()
+            if pd.notna(med):
+                lc = lc.fillna(med)
+                sd = lc.std(ddof=0)
+                if pd.notna(sd) and sd > 0:
+                    cols.append(((lc - lc.mean()) / sd).to_numpy(dtype=float))
+    if cfg.industry_neutral:
+        ind = _industry_series(df)
+        if ind is not None:
+            vc = ind.value_counts()
+            keep = [k for k, v in vc.items() if v >= max(2, cfg.industry_min_n)]
+            for k in keep[1:]:            # 留一个行业做基准，避免与截距完全共线
+                cols.append((ind == k).to_numpy(dtype=float))
+    if not cols:
+        return None
+    return np.column_stack([np.ones(n)] + cols)
+
+
+def _neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.Series:
+    """OLS 残差中性化：factor ~ 1 + log(流通市值) + 行业哑变量。
+
+    连续市值控制替代旧的分位桶内去均值（桶内仍有市值倾斜）。样本太少
+    （<30 或 <列数+5）时不做，返回原值（不误杀小样本）。
     """
-    cfg = cfg or Config()
-    parts: list[pd.Series] = []
-    weights: list[float] = []
-    for c, w in cfg.quality_w.items():
-        if c not in df.columns:
-            continue
-        col = df[c].astype(float)
-        if col.notna().sum() < 20:
-            continue
-        z = zscore(winsorize(col, cfg.winsor_sigma))
-        if c == "debt":
-            z = -z                      # 负债率负向：低负债质地好
-        parts.append(z)
-        weights.append(w)
-    if not parts:
-        return pd.Series(0.0, index=df.index)
-    wsum = sum(weights)
-    # 按位置相乘：pd.concat 的列名是各子因子名（roe/debt…），不能与整数 index 的
-    # 权重 Series 做 pandas 对齐（会并集错位全 NaN）。转 numpy 按位置加权。
-    arr = pd.concat(parts, axis=1).to_numpy(dtype=float)
-    arr = np.where(np.isnan(arr), 0.0, arr)          # NaN 子因子贡献 0（与 skipna 等价）
-    return pd.Series(arr @ (np.array(weights) / wsum), index=df.index).fillna(0.0)
-
-
-def _raw_momentum(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
-    """动量因子：优先"中期动量剔近月反转"（12-1 式），缺失时回退单期 ret_60。
-
-    单期 60 日动量在 A股夹在短期反转与中长期动量之间、有效性偏弱。当 cli 已补算
-    ret_120（中长期窗口涨幅）与 ret_20（近月涨幅）两列时，取 mid = ret_120 − w·ret_20，
-    把近月强反转剔除。缺任一列/全空时回退 ret_60，再缺则归 0。
-    """
-    if cfg is not None and "ret_120" in df.columns and "ret_20" in df.columns:
-        r120 = df["ret_120"].astype(float)
-        r20 = df["ret_20"].astype(float)
-        if r120.notna().any():
-            mid = r120 - cfg.momentum_reverse_weight * r20
-            return zscore(winsorize(mid)).fillna(0.0)
-    if "ret_60" not in df.columns or df["ret_60"].isna().all():
-        return pd.Series(0.0, index=df.index)
-    return zscore(winsorize(df["ret_60"].astype(float))).fillna(0.0)
-
-
-def _raw_lowvol(df: pd.DataFrame, vol_map: dict | None = None) -> pd.Series:
-    """低波动：优先用历史真实波动率（年化）。
-
-    行为约定（与 config.vol_kline_deadline 注释一致）：
-    - vol_map 非空且有值：覆盖的用波动率 z-score，未覆盖的归 0（中性）。
-      不引入单日振幅噪声——振幅代理噪声大，部分覆盖时中性比噪声更稳。
-    - vol_map 为空/None：回退到当日振幅代理（此时所有股票同等缺历史，用振幅
-      保持因子还有区分度）。
-    """
-    if vol_map:
-        vols = df["code"].astype(str).map(
-            lambda c: (vol_map.get(c) if c in (vol_map or {}) else None))
-        if vols.notna().any():
-            v = pd.to_numeric(vols, errors="coerce")
-            return -zscore(winsorize(v)).fillna(0.0)
-    if "amplitude" not in df.columns:
-        return pd.Series(0.0, index=df.index)
-    return -zscore(winsorize(df["amplitude"].astype(float)))
-
-
-def _raw_liquidity(df: pd.DataFrame) -> pd.Series:
-    """流动性因子：20日换手率均值，负向（A股低换手溢价，实证稳定）。
-
-    换手率高 = 投机度/游资换手活跃 → 未来收益低；低换手 = 筹码沉淀 → 溢价。
-    优先 turnover20（东财 K 线 f61 均值，pull 抓取），缺失回退当日换手
-    （新浪快照 turnover），再缺归 0（中性）。与低波因子同模式：部分覆盖
-    时缺失归 0，不引入单日噪声。
-    """
-    for c in ("turnover20", "turnover"):
-        if c in df.columns and pd.to_numeric(df[c], errors="coerce").notna().any():
-            v = pd.to_numeric(df[c], errors="coerce")
-            return -zscore(winsorize(v)).fillna(0.0)
-    return pd.Series(0.0, index=df.index)
-
-
-def size_neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.Series:
-    """市值中性化：按市值分位桶内去均值，消除大小盘对因子的污染。
-
-    不做中性化的因子可能只是因为“偏小市值”而显得有效。
-    """
-    if not cfg.size_neutral or factor.isna().all():
+    if not (cfg.size_neutral or cfg.industry_neutral):
         return factor
-    buckets = pd.qcut(df["mktcap"].rank(method="first"), cfg.size_buckets, labels=False)
-    out = factor.groupby(buckets).transform(lambda x: x - x.mean())
+    X = _design_matrix(df, cfg)
+    if X is None:
+        return factor
+    y = pd.to_numeric(factor, errors="coerce").to_numpy(dtype=float)
+    m = ~np.isnan(y)
+    if m.sum() < max(30, X.shape[1] + 5):
+        return factor
+    beta, *_ = np.linalg.lstsq(X[m], y[m], rcond=None)
+    resid = y - X @ beta
+    out = pd.Series(resid, index=factor.index, dtype=float)
+    out[~m] = np.nan
     return out
 
 
-def factor_corr(df: pd.DataFrame) -> pd.DataFrame:
-    """五因子两两相关矩阵（去相关诊断）：价值/质量/动量/低波/流动性高度相关
-    意味着隐性重复计分。只输出诊断不改因子。缺失的因子列自动跳过。"""
-    cols = [c for c in ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity")
-            if c in df.columns]
-    if len(cols) < 2:
-        return pd.DataFrame()
-    return df[cols].corr()
+def standardize(df: pd.DataFrame, s: pd.Series, cfg: Config) -> pd.Series:
+    """统一标准化：去极值 → 中性化 → (秩正态化 | z) → 缺失归 0（中性）。
 
-
-def industry_policy_bonus(df: pd.DataFrame, cfg: Config) -> pd.Series:
-    """行业/产业政策因子：命中政策扶持行业关键词 → +1（再乘配置加成），否则 0。
-
-    作为独立因子列保留，综合分里以加法并入（可微调权重）。
+    缺失归 0 的口径：中性 = 该因子不参与加分/减分。低波/换手在 K 线熔断时会部分
+    覆盖，缺失股票保持中性比塞单日噪声更稳（沿用旧契约）。
     """
-    ind = df["industry"].astype(str)
-    hit = pd.Series(0.0, index=df.index)
-    for kw in cfg.industry_bonus_kw:
-        hit = hit.where(~ind.str.contains(kw, na=False, case=False), cfg.industry_bonus)
-    return hit
+    v = winsorize(pd.to_numeric(s, errors="coerce"), cfg.winsor_sigma)
+    v = _neutralize(df, v, cfg)
+    z = rank_zscore(v) if cfg.rank_normalize else zscore(v)
+    return z.replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
 
 def industry_neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.Series:
-    """行业中性化：因子在行业内去均值（银行和银行比）。
+    """行业中性化（业内去均值）：保留给诊断/单测用。
 
-    负债率/换手率/估值天然带行业结构——银行负债率 90%+ 但并非质地差，
-    全市场横截面比较会系统性误杀。行业内去均值后，比较基准是同行业。
-    行业缺失（NaN/''）的股票不做中性化（保持原值，不误杀）。
+    打分主链路用 _neutralize 的回归残差口径（业内 + 连续市值）。行业缺失的股票
+    不做中性化（保持原值，不误杀）。
     """
-    if not cfg.industry_neutral or "industry" not in df.columns:
+    if not cfg.industry_neutral:
         return factor
-    ind = df["industry"].astype(str).fillna("")
-    has_ind = (ind != "") & (ind != "nan")
+    ind = _industry_series(df)
+    if ind is None:
+        return factor
+    has_ind = ind.notna()
     if has_ind.sum() < 50:
         return factor
     # 显式 float：factor 可能是 int64（测试合成），.loc 赋 float 值会 LossySetitemError
@@ -216,14 +183,202 @@ def industry_neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.
     return out
 
 
+def size_neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.Series:
+    """[兼容旧接口] 市值分位桶内去均值。新链路请用 _neutralize（连续市值回归残差）。"""
+    if not cfg.size_neutral or factor.isna().all():
+        return factor
+    cap = _size_series(df)
+    if cap is None:
+        return factor
+    buckets = pd.qcut(cap.rank(method="first"), getattr(cfg, "size_buckets", 5), labels=False)
+    return factor.groupby(buckets).transform(lambda x: x - x.mean())
+
+
+# ---------------- 权重（目标方差占比 → exposure） ----------------
+
+def factor_targets(cfg: Config | None = None) -> dict[str, float]:
+    """各因子的目标方差占比（归一化，和为 1）。
+
+    merge_lowrisk=True 时低波与低换手合并为 f_lowrisk 一个槽位，两者占比相加
+    （ρ=0.60，分开给权重等于重复计分）；False 时各自独立（便于 A/B 回测）。
+    """
+    cfg = cfg or Config()
+    t = {"f_value": float(cfg.w_value), "f_quality": float(cfg.w_quality),
+         "f_momentum": float(cfg.w_momentum)}
+    if getattr(cfg, "merge_lowrisk", True):
+        t["f_lowrisk"] = float(cfg.w_lowvol) + float(cfg.w_liquidity)
+    else:
+        t["f_lowvol"] = float(cfg.w_lowvol)
+        t["f_liquidity"] = float(cfg.w_liquidity)
+    t = {k: max(v, 0.0) for k, v in t.items()}
+    s = sum(t.values())
+    if s <= 0:
+        return {k: 0.0 for k in t}
+    return {k: v / s for k, v in t.items()}
+
+
+def score_exposure(cfg: Config | None = None) -> dict[str, float]:
+    """综合分里各因子的 exposure = sqrt(目标方差占比)。
+
+    因子经"去极值→中性化→秩正态化"后近似单位 sd，Σ exposure_i·f_i 的方差占比
+    才等于 target（相关性会带来少量偏差，用 variance_attribution 实测校验）。
+    """
+    return {k: float(np.sqrt(v)) for k, v in factor_targets(cfg or Config()).items()}
+
+
+def weight_fingerprint(cfg: Config | None = None) -> str:
+    """权重指纹：写进快照存档，权重变更后回测样本可分段（不同体系的 score 不混算）。"""
+    parts = [f"{k}={v:.4f}" for k, v in sorted(factor_targets(cfg or Config()).items())]
+    return hashlib.md5("|".join(parts).encode("utf-8")).hexdigest()[:8]
+
+
+def variance_attribution(df: pd.DataFrame, cfg: Config | None = None) -> dict[str, float]:
+    """实测方差归因：w_i·cov(f_i, score)/var(score)，和恰为 1（精确分解）。
+
+    因子间相关 ≠ 0 时 cov(f_i,score)/var 本身不求为 1，必须乘 exposure w_i：
+    var(score)=Σ_i w_i·cov(f_i,score)。share_i ≈ t_i + Σ_{j≠i}√(t_i·t_j)·ρ_ij，
+    所以"目标占比"与实际占比的差就是因子相关带来的交叉项——用它校验标定。
+    """
+    cfg = cfg or Config()
+    if "score" not in df.columns:
+        return {}
+    score = pd.to_numeric(df["score"], errors="coerce")
+    var = score.var(ddof=0)
+    if not pd.notna(var) or var <= 0:
+        return {}
+    out: dict[str, float] = {}
+    for c, w in score_exposure(cfg).items():
+        if c in df.columns and w > 0:
+            out[c] = float(w * pd.to_numeric(df[c], errors="coerce").cov(score, ddof=0) / var)
+    return out
+
+
+# ---------------- 各因子原始值 ----------------
+
+def _raw_value(df: pd.DataFrame) -> pd.Series:
+    """价值因子：账面市值比 + 盈利收益率，取可用者的平均（内部 z 化后合并）。"""
+    pb = _num_col(df, "pb")
+    mkt = _num_col(df, "mktcap")
+    npf = _num_col(df, "net_profit")
+    btob = np.where((pb > 0).to_numpy(), (1.0 / pb.where(pb > 0)).to_numpy(), np.nan)
+    # 盈利收益率 = net_profit(东财 TTM)/总市值。
+    # 亏损（<=0）→ 0：避免"低 PB 但亏损"的价值陷阱票退化成只看 1/PB 进前排。
+    # 缺数据（NaN）→ NaN：不能当 0！否则价值因子只剩 1/PB 一半离散度
+    # （实测 sd 0.69→0.50，方差 -47%），降级日与东财日的 score 混不可比。
+    etop = np.where(
+        (mkt > 0).to_numpy(),
+        np.where(npf.notna().to_numpy(),
+                 np.where((npf > 0).to_numpy(), (npf / mkt).fillna(0.0).to_numpy(), 0.0),
+                 np.nan),
+        np.nan,
+    )
+    zv = zscore(winsorize(pd.Series(btob, index=df.index)))
+    ze = zscore(winsorize(pd.Series(etop, index=df.index)))
+    return pd.concat([zv, ze], axis=1).mean(axis=1, skipna=True)
+
+
+def _raw_quality(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
+    """质量因子：ROE（水平）+ 净利同比（成长）+ 资产负债率（负向杠杆），可用者加权。
+
+    2026-12 降维：毛利/营收同比与 ROE/净利同比高度共线（综合分与三者秩相关
+    0.50/0.40/0.36），默认权重 0（仍作为诊断列与 AI 喂料保留）。列缺失自动跳过。
+    """
+    cfg = cfg or Config()
+    parts: list[pd.Series] = []
+    weights: list[float] = []
+    for c, w in cfg.quality_w.items():
+        if w == 0 or c not in df.columns:
+            continue
+        col = pd.to_numeric(df[c], errors="coerce")
+        if col.notna().sum() < 20:
+            continue
+        z = zscore(winsorize(col, cfg.winsor_sigma))
+        if c == "debt":
+            z = -z                      # 负债率负向：低负债质地好
+        parts.append(z)
+        weights.append(w)
+    if not parts:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    wsum = sum(weights)
+    # 按位置相乘：pd.concat 的列名是各子因子名（roe/debt…），不能与整数 index 的
+    # 权重 Series 做 pandas 对齐（会并集错位全 NaN）。转 numpy 按位置加权。
+    arr = pd.concat(parts, axis=1).to_numpy(dtype=float)
+    arr = np.where(np.isnan(arr), 0.0, arr)          # NaN 子因子贡献 0（与 skipna 等价）
+    return pd.Series(arr @ (np.array(weights) / wsum), index=df.index)
+
+
+def _raw_momentum(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
+    """动量因子：12-1 式中期动量（ret_120 − w·ret_20），逐只回退单期 ret_60。
+
+    A股 ≤1 月强反转、3-12 月动量有效，单期 60 日动量夹在两者之间。ret_120/ret_20
+    由 add_momentum_columns 用 K 线补算；某只票算不出 ret_120（停牌/次新/K线熔断）
+    时**逐只**回退 ret_60（旧实现只在整列全空时回退，部分缺失静默归 0）。
+    """
+    ret60 = _num_col(df, "ret_60")
+    if cfg is not None and "ret_120" in df.columns and "ret_20" in df.columns:
+        r120 = _num_col(df, "ret_120")
+        r20 = _num_col(df, "ret_20")
+        mid = (r120 - cfg.momentum_reverse_weight * r20).fillna(ret60)
+        if mid.notna().any():
+            return mid
+    if ret60.notna().any():
+        return ret60
+    return pd.Series(0.0, index=df.index, dtype=float)
+
+
+def _raw_lowvol(df: pd.DataFrame, vol_map: dict | None = None) -> pd.Series:
+    """低波动原始值（取负，越高越好）：优先历史年化波动率，缺失回退当日振幅。
+
+    vol_map: {code: 年化波动率 float}。部分覆盖时未覆盖的置 NaN（由 standardize
+    归一后填 0 = 中性，不引入单日振幅噪声）；vol_map 全空才用当日振幅代理。
+    """
+    if vol_map:
+        vols = df["code"].astype(str).str.zfill(6).map(vol_map)
+        v = pd.to_numeric(vols, errors="coerce")
+        if v.notna().any():
+            return -v
+    return -_num_col(df, "amplitude")
+
+
+def _raw_liquidity(df: pd.DataFrame) -> pd.Series:
+    """流动性原始值（取负，越高越好）：20 日换手均值优先，缺失回退当日换手。
+
+    换手率高 = 游资活跃/投机度 → 未来收益低；低换手 = 筹码沉淀 → 溢价（A股实证稳定）。
+    """
+    for c in ("turnover20", "turnover"):
+        v = _num_col(df, c)
+        if v.notna().any():
+            return -v
+    return pd.Series(np.nan, index=df.index, dtype=float)
+
+
+def factor_corr(df: pd.DataFrame) -> pd.DataFrame:
+    """因子两两相关矩阵（去相关诊断）：高度相关意味着隐性重复计分。只诊断不改因子。"""
+    cols = [c for c in ("f_value", "f_quality", "f_momentum", "f_lowvol",
+                        "f_liquidity", "f_lowrisk") if c in df.columns]
+    if len(cols) < 2:
+        return pd.DataFrame()
+    return df[cols].corr()
+
+
+def industry_policy_bonus(df: pd.DataFrame, cfg: Config) -> pd.Series:
+    """行业/产业政策因子：命中政策扶持行业关键词 → +1（再乘配置加成），否则 0。"""
+    if "industry" not in df.columns:
+        return pd.Series(0.0, index=df.index)
+    ind = df["industry"].astype(str)
+    hit = pd.Series(0.0, index=df.index)
+    for kw in cfg.industry_bonus_kw:
+        hit = hit.where(~ind.str.contains(kw, na=False, case=False), cfg.industry_bonus)
+    return hit
+
+
 def add_momentum_columns(df: pd.DataFrame, closes: dict,
                          cfg: Config) -> pd.DataFrame:
     """用已抓 K 线收盘补算 P1 中期动量列（ret_120 / ret_20）。
 
     主链路（pull）与降级路径（cli）共用，保证两处口径一致：
     动量 = ret_120 − w·ret_20（12-1 式，剔近月反转；A股 ≤1 月强反转）。
-    缺失 code 的列置 NaN → _raw_momentum 自动回退单期 ret_60，再缺归 0。
-    单只护栏：收盘为 0/NaN/不足窗口 → NaN，只丢这一只不毁整批。
+    单只护栏：收盘为 0/NaN/不足窗口 → NaN，只丢这一只不毁整批；下游逐只回退 ret_60。
     """
     def _ret_n(s, n):
         if s is None or len(s) <= n:
@@ -234,15 +389,17 @@ def add_momentum_columns(df: pd.DataFrame, closes: dict,
         return float((s.iloc[-1] / base - 1) * 100)
 
     out = df.copy()
-    out["ret_120"] = out["code"].astype(str).map(
-        lambda c: _ret_n(closes.get(str(c).zfill(6)), cfg.momentum_window))
-    out["ret_20"] = out["code"].astype(str).map(
-        lambda c: _ret_n(closes.get(str(c).zfill(6)), cfg.momentum_reverse_win))
+    keys = out["code"].astype(str).str.zfill(6)
+    out["ret_120"] = keys.map(lambda c: _ret_n(closes.get(c), cfg.momentum_window))
+    out["ret_20"] = keys.map(lambda c: _ret_n(closes.get(c), cfg.momentum_reverse_win))
     return out
 
 
 def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) -> pd.DataFrame:
-    """输入清洗后的股票池，输出带各因子原始分与综合分的 DataFrame。vol_map: {code: close_Series}。"""
+    """输入清洗后的股票池，输出带各因子分与综合分的 DataFrame。
+
+    vol_map: {code: 年化波动率 float}（fetch_pool_kline_stats 的产物）。
+    """
     d = df.copy()
 
     # ROE 口径保护（P1-2）：f37 异常值（亏损/未盈利公司的 +115% 等，与 F10 ROEJQ
@@ -251,33 +408,28 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
         r = pd.to_numeric(d["roe"], errors="coerce")
         d["roe"] = r.where(r.between(cfg.roe_clamp_min, cfg.roe_clamp_max))
 
-    # 统一标准化：raw → 2.5σ 去极值 → (秩正态化 | z-score) → 市值/行业双重中性化
-    def _std(col: pd.Series) -> pd.Series:
-        s = winsorize(col, cfg.winsor_sigma)
-        z = rank_zscore(s) if cfg.rank_normalize else zscore(s)
-        return size_neutralize(d, industry_neutralize(d, z, cfg), cfg)
-
-    d["f_value"] = _raw_value(d)          # 内部已含 z 化+缩尾+中性化
-    d["f_quality"] = _raw_quality(d, cfg)
-    d["f_momentum"] = _raw_momentum(d, cfg)
-    d["f_lowvol"] = _raw_lowvol(d, vol_map)
-    d["f_liquidity"] = _raw_liquidity(d)
+    d["f_value"] = standardize(d, _raw_value(d), cfg)
+    d["f_quality"] = standardize(d, _raw_quality(d, cfg), cfg)
+    d["f_momentum"] = standardize(d, _raw_momentum(d, cfg), cfg)
+    d["f_lowvol"] = standardize(d, _raw_lowvol(d, vol_map), cfg)
+    d["f_liquidity"] = standardize(d, _raw_liquidity(d), cfg)
+    # 低波+低换手合并为"低关注度"槽位（ρ≈0.6 同一个 bet）：各自已单位化，等权合并后
+    # 再单位化，避免其中一个缺失时把另一个的方差也拉低一半。
+    if getattr(cfg, "merge_lowrisk", True):
+        d["f_lowrisk"] = standardize(d, 0.5 * d["f_lowvol"] + 0.5 * d["f_liquidity"], cfg)
     d["f_industry"] = industry_policy_bonus(d, cfg)   # 离散政策加分，不中性化
 
-    # 标准化 + 中性化（价值已在 _raw_value 内部做过；这里统一再做一遍等价处理）
-    for c in ["f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity"]:
-        d[c] = _std(d[c])
-    # 行业政策因子不中性化（本身是离散政策性加分）
-
-    # 综合分 = 纯五因子分（价值/质量/动量/低波动/流动性）。行业政策加成 f_industry
-    # 是离散政策性加分，与 z-score 因子不同量纲，不混进纯因子分——在精调层
-    # (score_adj) 单独并入，避免污染因子回测的归因口径。
-    d["score"] = (
-        cfg.w_value * d["f_value"]
-        + cfg.w_quality * d["f_quality"]
-        + cfg.w_momentum * d["f_momentum"]
-        + cfg.w_lowvol * d["f_lowvol"]
-        + cfg.w_liquidity * d["f_liquidity"]
-    )
+    # 综合分 = Σ exposure_i·f_i（exposure=sqrt(目标方差占比)），然后整体 z 化：
+    # ① 不能把 exposure 归一化到和为 1——那会把方差占比从 (w)² 变回 (w/Σw)²，
+    #    "权重=目标方差占比"的语义失效（实测归因变成 134%/110%/…）；
+    # ② 合成后 z 化让 score sd 恰为 1，深检/雷区的离散加减分直接可读为 σ 单位。
+    # 行业政策加成 f_industry 是离散政策性加分、不同量纲，不混进纯因子分——
+    # 在精调层 score_adj 单独并入。
+    exp = score_exposure(cfg)
+    raw = pd.Series(0.0, index=d.index, dtype=float)
+    for c, w in exp.items():
+        if c in d.columns and w > 0:
+            raw = raw + w * d[c].astype(float)
+    d["score"] = zscore(raw)
     d["rank"] = d["score"].rank(ascending=False, method="first")
     return d

@@ -45,6 +45,25 @@ def test_listing_days_baostock_dashed_and_numeric(tmp_path):
     assert d_int.iloc[0] == 0
 
 
+def _force_manifest_ts(cfg, day, hms: str):
+    """把当日 manifest 的 updated_at 固定为某时刻（北京，带时区）。
+
+    is_fresh 有"北京时间 09:45 之后 + 距今 ≤1h"的硬门槛，直接依赖挂钟——测试必须
+    注入固定时间戳，否则早上 09:45 前跑 pytest 必红（test_v3 已示范，这里两条漏了）。
+    """
+    import json as _json
+    p = dailydb.manifest_path(cfg, day)
+    m = _json.load(open(p, encoding="utf-8"))
+    m["updated_at"] = f"{dt.date.today().isoformat()}T{hms}+08:00"
+    with open(p, "w", encoding="utf-8") as f:
+        _json.dump(m, f, ensure_ascii=False)
+
+
+def _now_bj(hh: int = 10, mm: int = 30) -> dt.datetime:
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).replace(
+        hour=hh, minute=mm, second=0, microsecond=0)
+
+
 def test_dailydb_roundtrip_fresh(tmp_path):
     cfg = _cfg(str(tmp_path))
     day = dt.date.today().strftime("%Y%m%d")
@@ -54,7 +73,8 @@ def test_dailydb_roundtrip_fresh(tmp_path):
     meta = {"source": "eastmoney", "universe": "x", "degraded": False}
     bt = {"ok": True, "days": 5}
     dailydb.save_day(cfg, day, snapshot=snap, top=top, deep=deep, meta=meta, backtest=bt)
-    assert dailydb.is_fresh(cfg, day) is True
+    _force_manifest_ts(cfg, day, "10:00:00")
+    assert dailydb.is_fresh(cfg, day, now_bj=_now_bj(10, 30)) is True
     out = dailydb.load_day(cfg, day)
     assert list(out["top"]["code"]) == ["600519"]
     assert out["deep"]["chip_adj"].iloc[0] == 0.4
@@ -213,7 +233,8 @@ def test_run_from_db_deep_fill_when_empty(tmp_path, monkeypatch):
     dailydb.save_day(cfg, day, snapshot=snap, top=snap, deep=None,
                      meta={"source": "eastmoney", "universe": "x", "degraded": False},
                      backtest={"ok": False, "days": 0})
-    assert dailydb.is_fresh(cfg, day) is True
+    _force_manifest_ts(cfg, day, "10:00:00")
+    assert dailydb.is_fresh(cfg, day, now_bj=_now_bj(10, 30)) is True
     # mock 补深检：给出一行
     fake_deep = pd.DataFrame({"code": ["600519"], "name": ["茅台"], "buy": [1480.0],
                               "stop": [1406.0], "ma20": [1495.5], "main_cost": [1470.25],

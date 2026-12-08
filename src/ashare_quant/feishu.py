@@ -22,7 +22,7 @@ import time
 
 import requests
 
-from .config import Config
+from .config import Config, health_label, weights_label
 
 # ---- 选股结果表 ----
 # 排名 | 代码 | 名称 | 行业 | 现价 | 今涨跌 | 60日涨幅 | ROE% | 净利同比 | 毛利率 | PE | PB | 流通市值 | 换手 | 精调分 | 因子分
@@ -33,6 +33,7 @@ _SEL_COLUMNS = [
     {"name": "industry", "display_name": "行业", "width": "auto", "data_type": "text"},
     {"name": "price", "display_name": "现价", "width": "auto", "data_type": "text"},
     {"name": "pct", "display_name": "今涨跌", "width": "auto", "data_type": "text"},
+    {"name": "limit_up", "display_name": "涨停", "width": "auto", "data_type": "text"},
     {"name": "ret_60", "display_name": "60日涨幅", "width": "auto", "data_type": "text"},
     {"name": "roe", "display_name": "ROE%", "width": "auto", "data_type": "text"},
     {"name": "np_yoy", "display_name": "净利同比", "width": "auto", "data_type": "text"},
@@ -47,7 +48,7 @@ _SEL_COLUMNS = [
     {"name": "score_adj_pct", "display_name": "精调分(0-100)", "width": "auto", "data_type": "text"},
     {"name": "score_pct", "display_name": "因子分(0-100)", "width": "auto", "data_type": "text"},
 ]
-_SEL_KEYS = ["rank", "code", "name", "industry", "price", "pct", "ret_60", "roe",
+_SEL_KEYS = ["rank", "code", "name", "industry", "price", "pct", "limit_up", "ret_60", "roe",
              "np_yoy", "gross_margin", "pe", "pb", "floatcap", "turnover",
              "score_adj_pct", "score_pct"]
 
@@ -151,16 +152,25 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
     """构造飞书卡片 elements 列表。"""
     bt = backtest or {}
 
-    # ---- 顶部：股票池 + 自我检验摘要 ----
-    lines = [f"**股票池**：{meta.get('universe', '—')}"]
+    # ---- 顶部：股票池 + 权重 + 自我检验摘要 + 健康度闸门 ----
+    lines = [f"**股票池**：{meta.get('universe', '—')}",
+             f"**因子权重**（目标方差占比）：{weights_label(meta)}"]
     if meta.get("degraded"):
         lines.append("⚠️ **今日东财接口异常，数据已降级**（新浪源）：行业/动量等字段缺失，"
                      "综合分不具可比性，深度校验可能缺失。仅供参考。")
     if bt.get("ok"):
+        status, reason = health_label(bt)
+        if status == "fail":
+            lines.append(f"🚨 **因子方向存疑**：{reason}")
+        elif status == "warn":
+            lines.append(f"⚠️ **因子在拖后腿**：{reason}")
+        elif status == "review":
+            lines.append(f"ℹ️ {reason}")
         lines.append(
-            f"**自我检验**：分组差 {_num(bt.get('spread_mean'), '{:.2%}')} · "
-            f"RankIC {_num(bt.get('ic_mean'), '{:.3f}')} · ICIR "
-            f"{_num(bt.get('icir'), '{:.2f}')} · 多头占优 {_num(bt.get('hit_rate'), '{:.0%}')}")
+            f"**自我检验**：多头超额 {_num(bt.get('excess_mean'), '{:+.2%}')} "
+            f"(vs等权) · RankIC {_num(bt.get('ic_mean'), '{:+.3f}')} · "
+            f"ICIR(非重叠) {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('icir_nonoverlap'), '{:+.2f}')} · 多头占优 "
+            f"{_num(bt.get('hit_rate'), '{:.0%}')} · 换手 {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('turnover'), '{:.0%}')}")
     elif bt.get("days"):
         lines.append(f"**自我检验**：历史快照 {int(bt['days'])} 个交易日，继续积累中…")
     elements = [{"tag": "markdown", "content": "\n".join(lines)}]
