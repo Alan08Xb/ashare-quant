@@ -125,11 +125,12 @@ def select_top(cand: pd.DataFrame, cfg: Config) -> pd.DataFrame:
 def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
     """把深检加成(基金/筹码/形态) + 行业加成合入精调分 score_adj，重新排名出 Top。
 
-    score 保留为纯因子分（价值/质量/动量/低关注度），归档回测口径一致、可归因；
+    score 保留为纯因子分（价值/质量/动量/低波），归档回测口径一致、可归因；
     score_adj = 纯因子分 + 行业政策加成(f_industry) + 基金/筹码/形态深检加成 - 雷区惩罚。
     返回 (top, deep_disp)。深检部分失败/熔断时 deep 缺行，缺失 code 加成归 0。
     """
     cand = cand.copy()
+    cand["heat_adj"] = cand["heat_adj"] if "heat_adj" in cand.columns else 0.0
     if not deep.empty:
         deep = deep.set_index("code")
         def _map(col, default=0.0):
@@ -150,13 +151,13 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
         else:
             cand["risk_pen"] = 0.0
         cand["score_adj"] = cand["score"] + cand["industry_adj"] + cand["fund_bonus"] \
-            + cand["chip_adj"] + cand["pattern_adj"] - cand["risk_pen"]
+            + cand["chip_adj"] + cand["pattern_adj"] + cand["heat_adj"] - cand["risk_pen"]
         # 加成量级检查：加成绝对值总和 vs score 标准差。超过 1.5× 说明加成分量过高，
         # 只警告不干预（用户据此调 config 的 *_BONUS 值）。
         try:
             tot = (cand["industry_adj"].abs() + cand["fund_bonus"].abs()
                    + cand["chip_adj"].abs() + cand["pattern_adj"].abs()
-                   + cand["risk_pen"].abs()).median()
+                   + cand["heat_adj"].abs() + cand["risk_pen"].abs()).median()
             sd = float(cand["score"].std(ddof=0))
             if sd > 0 and tot > 1.5 * sd:
                 print(f"      !! 深检加成中位数 {tot:.3f} 超过 score 标准差 {sd:.3f} 的 1.5×，"
@@ -170,7 +171,7 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
         cand["pattern_adj"] = 0.0
         cand["risk_pen"] = 0.0
         cand["industry_adj"] = cand["f_industry"] if "f_industry" in cand.columns else 0.0
-        cand["score_adj"] = cand["score"] + cand["industry_adj"]
+        cand["score_adj"] = cand["score"] + cand["industry_adj"] + cand["heat_adj"]
     cand["rank"] = cand["score_adj"].rank(ascending=False, method="first")
     cand = cand.sort_values("rank")
     top = select_top(cand, cfg)

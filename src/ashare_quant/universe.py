@@ -61,6 +61,17 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     d["days_listed"] = days_listed
     d = d[(days_listed.isna()) | (days_listed >= cfg.min_listing_days)]
 
+    # 3a) 剔除亏损股（2026-12 用户确认）：ROE<0 或净利润<0 → 直接出局。
+    # 质量因子 40% 权重下，低质量票仍会被价值/动量顶进榜单（实测 Top15 曾现
+    # ROE -7.75% 的造纸股），亏损股必须硬剔除。数据缺失（NaN）不剔除。
+    if cfg.exclude_loss:
+        if "roe" in d.columns:
+            r = pd.to_numeric(d["roe"], errors="coerce")
+            d = d[r.isna() | (r >= 0)]
+        if "net_profit" in d.columns:
+            np_ = pd.to_numeric(d["net_profit"], errors="coerce")
+            d = d[np_.isna() | (np_ >= 0)]
+
     # 4) 流动性门槛：成交额 / 流通市值
     d = d[d["amount"] >= cfg.min_amount]
     if cfg.min_float_cap > 0:

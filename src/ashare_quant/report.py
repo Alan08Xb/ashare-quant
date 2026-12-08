@@ -133,12 +133,12 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         ]
 
     lines += ["## Top 组合", ""]
-    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up",
+    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up", "heat",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
                         "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     header = "| " + " | ".join({"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
-                                "price": "现价", "pct": "今涨跌", "limit_up": "涨停",
+                                "price": "现价", "pct": "今涨跌", "limit_up": "涨停", "heat": "热度",
                                 "ret_60": "60日涨幅",
                                 "roe": "ROE%", "np_yoy": "净利同比", "gross_margin": "毛利率",
                                 "pe": "PE", "pb": "PB", "floatcap": "流通市值",
@@ -275,12 +275,12 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
         <div class="card"><h3>自我检验</h3>
         <p class="hint">历史快照尚不足（{bt.get('days',0)} 个交易日），继续每日运行会自动积累后开始回测。</p></div>"""
 
-    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up",
+    cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up", "heat",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
                         "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     heads = {"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
-             "price": "现价", "pct": "今涨跌", "limit_up": "涨停", "ret_60": "60日涨幅", "roe": "ROE%",
+             "price": "现价", "pct": "今涨跌", "limit_up": "涨停", "heat": "热度", "ret_60": "60日涨幅", "roe": "ROE%",
              "np_yoy": "净利同比", "gross_margin": "毛利率", "pe": "PE", "pb": "PB",
              "floatcap": "流通市值", "turnover": "换手", "score_adj_pct": "精调分(0-100)",
              "score_pct": "因子分(0-100)"}
@@ -408,6 +408,9 @@ def write_reports(top: pd.DataFrame, meta: dict, backtest: dict, cfg: Config,
         bj = code.str.match(r"^(43|83|87|92)\d{4}$")
         lim = np.where(gem_star, 19.5, np.where(bj, 29.5, 9.8))
         top["limit_up"] = np.where((lim - pct) <= 0.3, "封板", "")
+    # 热度标注：换手率 5/20 抬升 + 量比达标 → 资金关注度抬升（heat_adj 加分）
+    if "heat_adj" in top.columns:
+        top["heat"] = np.where(pd.to_numeric(top["heat_adj"], errors="coerce") > 0, "放量", "")
     md = render_markdown(top, meta, backtest, deep)
     html = render_html(top, meta, backtest, deep, ai_text)
     md_path = os.path.join(cfg.report_dir, "report.md")

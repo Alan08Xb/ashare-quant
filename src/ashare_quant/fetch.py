@@ -398,11 +398,17 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
                 close = pd.to_numeric(k["close"], errors="coerce")
                 close.index = pd.to_datetime(k["date"], errors="coerce")
                 close = close.dropna()
-                s = pd.to_numeric(k.get("turnover"), errors="coerce").dropna().tail(window)
-                out[c] = {
-                    "close": close.sort_index(),
-                    "turnover20": float(s.mean()) if len(s) >= 5 else float("nan"),
-                }
+                kf = pd.to_numeric(k.get("turnover"), errors="coerce").dropna()
+                rec: dict = {"close": close.sort_index()}
+                # 换手率 20 日均值（流动性约束）+ 5 日均值（热度信号）；≥5 根才算
+                if len(kf) >= 5:
+                    rec["turnover20"] = float(kf.tail(window).mean())
+                    rec["turnover5"] = float(kf.tail(5).mean())
+                # 20 日日均|日收益|（%）：暴涨暴跌剔除（InStock 低ATR成长口径）
+                r = close.pct_change().dropna().abs() * 100.0
+                if len(r) >= 10:
+                    rec["absr20"] = float(r.tail(window).mean())
+                out[c] = rec
             except Exception:
                 pass
             if deadline is not None and (time.time() - t0) > deadline:

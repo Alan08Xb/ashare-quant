@@ -32,7 +32,7 @@ def _sample_df(n=400) -> pd.DataFrame:
         "pct": rng.uniform(-4, 8, n),
         "amount": rng.uniform(2e7, 2e9, n),
         "amplitude": rng.uniform(1, 9, n),
-        "turnover": rng.uniform(0.3, 12, n),
+        "turnover": rng.uniform(0.5, 15, n),   # 保持在新流动性约束区间内，测试不受剔除影响
         "pe": rng.uniform(-20, 60, n),
         "pb": rng.uniform(0.5, 8, n),
         "mktcap": rng.uniform(1e9, 8e10, n),

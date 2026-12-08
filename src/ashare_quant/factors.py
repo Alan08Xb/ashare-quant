@@ -343,13 +343,64 @@ def _raw_lowvol(df: pd.DataFrame, vol_map: dict | None = None) -> pd.Series:
 def _raw_liquidity(df: pd.DataFrame) -> pd.Series:
     """流动性原始值（取负，越高越好）：20 日换手均值优先，缺失回退当日换手。
 
-    换手率高 = 游资活跃/投机度 → 未来收益低；低换手 = 筹码沉淀 → 溢价（A股实证稳定）。
+    2026-12 起仅作诊断/存档用：换手率退出 alpha 打分（w_liquidity=0），低换手
+    溢价在 A 股 2017 后衰减、与低波 ρ=0.60 重复计分、实盘容量差。换手率现在
+    只做可交易性硬约束（apply_liquidity_filter）与热度抬升信号（heat_signal）。
     """
     for c in ("turnover20", "turnover"):
         v = _num_col(df, c)
         if v.notna().any():
             return -v
     return pd.Series(np.nan, index=df.index, dtype=float)
+
+
+def apply_liquidity_filter(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    """可交易性硬约束（打分前剔除，2026-12 用户确认方案）。
+
+    换手率不再是收益方向因子，只回答"能不能上车/下车"：
+      - 20 日均换手 < min_turnover20 → 僵尸股（买不满/卖不掉，回测收益拿不到）
+      - 20 日均换手 > max_turnover20 → 游资投机/拥挤（次日反转、滑点大）
+      - 20 日日均|日收益| ≥ vol_cap → 暴涨暴跌票（InStock 低ATR成长同口径，
+        日均巨震的题材炒作股给不出稳定排序，剔除）
+    数据缺失（降级路径）一律保留——"没有数据"不等于"不合格"，下游因子归 0 中性。
+    """
+    d = df.copy()
+    n0 = len(d)
+    t20 = _num_col(d, "turnover20")
+    t = t20 if t20.notna().any() else _num_col(d, "turnover")
+    keep = pd.Series(True, index=d.index)
+    if cfg.min_turnover20 > 0:
+        keep &= t.isna() | (t >= cfg.min_turnover20)
+    if cfg.max_turnover20 > 0:
+        keep &= t.isna() | (t <= cfg.max_turnover20)
+    d = d[keep]
+    if cfg.exclude_volatile and "absr20" in d.columns:
+        a = pd.to_numeric(d["absr20"], errors="coerce")
+        d = d[a.isna() | (a < cfg.vol_cap)]
+    if len(d) < n0:
+        print(f"      流动性硬约束剔除 {n0 - len(d)} 只"
+              f"（换手区间[{cfg.min_turnover20}%,{cfg.max_turnover20}%]"
+              f"{'/暴涨暴跌' if cfg.exclude_volatile else ''}），剩 {len(d)} 只")
+    return d
+
+
+def heat_signal(df: pd.DataFrame, cfg: Config) -> pd.Series:
+    """热度/关注度抬升信号（替代旧的"低换手 = 好"打分，2026-12）。
+
+    5 日均换手 / 20 日均换手 ≥ heat_ratio 且当日量比 ≥ heat_vol_ratio → 资金关注度
+    正在抬升（与 InStock「放量上涨」同源，量比条件缺列时只要求换手比）。
+    只奖励"相对自身放量"，不做水平方向打分；产出 σ 单位小额加分（heat_bonus）。
+    """
+    out = pd.Series(0.0, index=df.index, dtype=float)
+    if not {"turnover5", "turnover20"}.issubset(df.columns):
+        return out
+    t5 = pd.to_numeric(df["turnover5"], errors="coerce")
+    t20 = pd.to_numeric(df["turnover20"], errors="coerce")
+    cond = (t20 > 0) & (t5 / t20 >= cfg.heat_ratio)
+    if "vol_ratio" in df.columns:
+        vr = pd.to_numeric(df["vol_ratio"], errors="coerce")
+        cond = cond & (vr >= cfg.heat_vol_ratio)
+    return cond.fillna(False).astype(float) * float(cfg.heat_bonus)
 
 
 def factor_corr(df: pd.DataFrame) -> pd.DataFrame:
@@ -408,16 +459,22 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
         r = pd.to_numeric(d["roe"], errors="coerce")
         d["roe"] = r.where(r.between(cfg.roe_clamp_min, cfg.roe_clamp_max))
 
+    # 可交易性硬约束（2026-12）：换手区间 + 暴涨暴跌，必须在打分/标准化之前剔除，
+    # 避免污染因子分布（缺失值保留，下游归 0 中性）。
+    d = apply_liquidity_filter(d, cfg)
+
     d["f_value"] = standardize(d, _raw_value(d), cfg)
     d["f_quality"] = standardize(d, _raw_quality(d, cfg), cfg)
     d["f_momentum"] = standardize(d, _raw_momentum(d, cfg), cfg)
     d["f_lowvol"] = standardize(d, _raw_lowvol(d, vol_map), cfg)
     d["f_liquidity"] = standardize(d, _raw_liquidity(d), cfg)
-    # 低波+低换手合并为"低关注度"槽位（ρ≈0.6 同一个 bet）：各自已单位化，等权合并后
-    # 再单位化，避免其中一个缺失时把另一个的方差也拉低一半。
-    if getattr(cfg, "merge_lowrisk", True):
+    # 低波+低换手合并为"低关注度"槽位（仅当 merge_lowrisk=True 的旧口径 A/B 时启用；
+    # 2026-12 起默认关闭，换手率退出打分）。各自已单位化，等权合并后再单位化。
+    if getattr(cfg, "merge_lowrisk", False):
         d["f_lowrisk"] = standardize(d, 0.5 * d["f_lowvol"] + 0.5 * d["f_liquidity"], cfg)
     d["f_industry"] = industry_policy_bonus(d, cfg)   # 离散政策加分，不中性化
+    # 热度/关注度抬升信号（换手率 5/20 比 + 量比）：σ 单位小额加分，精调层并入。
+    d["heat_adj"] = heat_signal(d, cfg)
 
     # 综合分 = Σ exposure_i·f_i（exposure=sqrt(目标方差占比)），然后整体 z 化：
     # ① 不能把 exposure 归一化到和为 1——那会把方差占比从 (w)² 变回 (w/Σw)²，

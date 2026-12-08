@@ -34,6 +34,7 @@ _SEL_COLUMNS = [
     {"name": "price", "display_name": "现价", "width": "auto", "data_type": "text"},
     {"name": "pct", "display_name": "今涨跌", "width": "auto", "data_type": "text"},
     {"name": "limit_up", "display_name": "涨停", "width": "auto", "data_type": "text"},
+    {"name": "heat", "display_name": "热度", "width": "auto", "data_type": "text"},
     {"name": "ret_60", "display_name": "60日涨幅", "width": "auto", "data_type": "text"},
     {"name": "roe", "display_name": "ROE%", "width": "auto", "data_type": "text"},
     {"name": "np_yoy", "display_name": "净利同比", "width": "auto", "data_type": "text"},
@@ -48,7 +49,7 @@ _SEL_COLUMNS = [
     {"name": "score_adj_pct", "display_name": "精调分(0-100)", "width": "auto", "data_type": "text"},
     {"name": "score_pct", "display_name": "因子分(0-100)", "width": "auto", "data_type": "text"},
 ]
-_SEL_KEYS = ["rank", "code", "name", "industry", "price", "pct", "limit_up", "ret_60", "roe",
+_SEL_KEYS = ["rank", "code", "name", "industry", "price", "pct", "limit_up", "heat", "ret_60", "roe",
              "np_yoy", "gross_margin", "pe", "pb", "floatcap", "turnover",
              "score_adj_pct", "score_pct"]
 

@@ -150,6 +150,10 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     # 流动性因子：20 日换手均值（同上一次抓取的 K 线），缺失回退当日换手。
     uni["turnover20"] = uni["code"].astype(str).str.zfill(6).map(
         lambda c: stats.get(c, {}).get("turnover20"))
+    uni["turnover5"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("turnover5"))
+    uni["absr20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("absr20"))
     cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
 

@@ -24,6 +24,10 @@ class Config:
         self.incl_bj: bool = _env("INCL_BJ", False)      # 是否包含北交所（默认排除，流动性差）
         self.min_listing_days: int = _env("MIN_LISTING_DAYS", 180)  # 排除上市不足 N 天（次新；IPO 首日无涨跌幅的暴涨会污染动量因子，60→180）
         self.exclude_st: bool = _env("EXCLUDE_ST", True) # 排除 ST / *ST / 退市
+        # 剔除亏损股（2026-12 用户确认）：ROE<0 或净利<0 → 出局。质量因子 40% 权重下
+        # 低质量票仍会被价值/动量顶进榜单（实测 Top15 曾现 ROE -7.75% 造纸股），
+        # 亏损股必须硬剔除；数据缺失（NaN）不算亏损、不剔除。
+        self.exclude_loss: bool = _env("EXCLUDE_LOSS", True)
         self.min_amount: float = _env("MIN_AMOUNT", 5e7) # 单日成交额下限(元)，流动性门槛，默认 5000 万
         self.min_float_cap: float = _env("MIN_FLOAT_CAP", 0.0)      # 流通市值下限(元)，默认不限
         self.exclude_negative_equity: bool = _env("EXCLUDE_NEG_EQUITY", True)  # 排除净资产为负(资不抵债)：其 ROE/PE 无意义
@@ -51,24 +55,26 @@ class Config:
         # 且因子在"去极值→中性化→秩正态化"后按构造为单位 sd，故方差占比≈target。
         # 实际占比每次 run 都会打印（variance_attribution），可用它校验标定。
         # 标定依据（A股 20 日持有 + 日频重排、结合本仓库实测 IC 与因子相关性）：
-        #   质量 0.30：长期最稳的溢价来源（ROE 水平+净利同比+低负债），但不能再给 0.40
-        #              否则单因子独大；A股质量因子 20 日 IC 约 0.02~0.05，给 30% 权重合理。
-        #   价值 0.25：BP/EP 与质量相关性低（ρ≈0.18，实测），是真正的分散来源；A股
-        #              2019-2021 弱、2022 后强，中长期有效，25% 不追高。
-        #   动量 0.20：12-1 剔了近月反转后 A股中期动量才有效（裸 60 日夹在反转与动量
-        #              之间）；但动量方差本身大、易被题材切换打断，20% 上限。
-        #   低关注度 0.25：= 低波 0.10 + 低换手 0.15 合并成一个槽位（两者 ρ=0.60，是
-        #              同一个"投机度/关注度" bet，分开给权重等于重复计分）。A股短期
-        #              低换手溢价是全市场最稳的异象之一，故给到 25%。
-        # 四者归一化为 1.0（价值 25% / 质量 30% / 动量 20% / 低关注度 25%）。
-        self.w_value: float = _env("W_VALUE", 0.25)
-        self.w_quality: float = _env("W_QUALITY", 0.30)
-        self.w_momentum: float = _env("W_MOMENTUM", 0.20)
-        self.w_lowvol: float = _env("W_LOWVOL", 0.10)     # 低波（并入低关注度槽位）
-        self.w_liquidity: float = _env("W_LIQUIDITY", 0.15)  # 低换手（并入低关注度槽位）
-        # 低波与低换手合并为一个"低关注度"因子槽位（ρ=0.60 高度相关，分开给权重=
-        # 重复计分）。False 时退回五因子各自独立加权（便于做 A/B 回测对比）。
-        self.merge_lowrisk: bool = _env("MERGE_LOWRISK", True)
+        #   质量 0.40：长期最稳的溢价来源（ROE 水平+净利同比+低负债）；子因子已降维，
+        #              共线不再虚增方差，故给到上限 40%（**必须配合亏损股剔除**，否则
+        #              低质量票会被价值/动量顶进榜单）。
+        #   价值 0.30：BP/EP 与质量相关性低（ρ≈0.18，实测），是真正的分散来源；A股
+        #              2019-2021 弱、2022 后强，中长期有效。
+        #   动量 0.15：12-1 剔了近月反转后才有效，但方差大、易被题材切换打断，只给
+        #              15%——权重降低同时削弱了"追高"倾向。
+        #   低波 0.15：防御端 alpha（低波异象，A股散户结构下稳定）；与价值 ρ=0.53
+        #              有重叠，所以不能再高。
+        # 换手率/流动性不再当 alpha（2026-12 修订）：低换手溢价 A股 2017 后衰减、
+        # 与低波 ρ=0.60 重复计分、低换手票实盘容量差。改为可交易性硬约束
+        # （min/max_turnover20 + min_amount），"关注度"只以放量抬升 heat_bonus 做
+        # 小额加分，不再按换手率水平线性打分。
+        self.w_value: float = _env("W_VALUE", 0.30)
+        self.w_quality: float = _env("W_QUALITY", 0.40)
+        self.w_momentum: float = _env("W_MOMENTUM", 0.15)
+        self.w_lowvol: float = _env("W_LOWVOL", 0.15)
+        self.w_liquidity: float = _env("W_LIQUIDITY", 0.0)   # 已降为约束，权重默认 0
+        # 低波与低换手合并槽位：默认关闭（换手率已退出打分）；True 可复现旧口径做 A/B。
+        self.merge_lowrisk: bool = _env("MERGE_LOWRISK", False)
 
         # 质量因子内部子因子权重（对存在的列归一化后加权）。
         # 2026-12 降维：ROE / 毛利 / 净利同比 / 营收同比 本质都是"当期盈利能力"，
@@ -280,10 +286,31 @@ class Config:
         self.vol_ratio_bonus_hi: float = _env("VOL_RATIO_BONUS_HI", 2.5)
         self.vol_ratio_bonus: float = _env("VOL_RATIO_BONUS", 0.05)  # 缩放后的小额确认加分
 
-        # ---- 流动性因子数据（低换手溢价）----
+        # ---- 流动性因子数据（仅诊断用，已退出打分）----
         # 20 日换手率均值：东财 K 线 f61 有换手，pull 并行抓取算均值；缺失/降级路径
         # 回退当日换手（新浪快照 turnover），再缺归 0（中性）。
         self.liquidity_window: int = _env("LIQUIDITY_WINDOW", 20)
+
+        # ---- 流动性硬约束（2026-12：换手率从"低换手 alpha"降为可交易性门槛）----
+        # 逻辑：换手率高低不是收益方向信号，只决定"能不能上车/下车"——
+        #   太低 = 僵尸股（买不满、卖不掉，回测收益拿不到）；
+        #   太高 = 游资投机/拥挤（次日反转、滑点大、容易被闷杀）。
+        # 两端都只做区间约束，不进打分。单位 %（turnover20 本身是百分数）；0 = 关闭该侧。
+        self.min_turnover20: float = _env("MIN_TURNOVER20", 0.5)    # 20日均换手下限(%)
+        self.max_turnover20: float = _env("MAX_TURNOVER20", 15.0)   # 20日均换手上限(%)
+        # 暴涨暴跌剔除（对齐 InStock「低ATR成长」口径）：20 日日均|日收益| ≥ vol_cap(%)
+        # 说明该票日内/隔日巨震，属题材炒作而非"低波防御"，打分体系给不出稳定排序。
+        # absr20 由 fetch_pool_kline_stats 从收盘序列算出；缺列（降级路径）时跳过此项。
+        self.exclude_volatile: bool = _env("EXCLUDE_VOLATILE", True)
+        self.vol_cap: float = _env("VOL_CAP", 10.0)                 # 日均绝对涨跌幅上限(%)
+        self.vol_cap_window: int = _env("VOL_CAP_WINDOW", 20)
+
+        # ---- 热度信号（关注度抬升；替代旧的"低换手 = 好"方向性打分）----
+        # 5日均换手 / 20日均换手 ≥ heat_ratio 且当日量比 ≥ heat_vol_ratio → 资金关注度
+        # 正在抬升（与 InStock「放量上涨」同源）。只给小额加分，不构成主要排序依据。
+        self.heat_ratio: float = _env("HEAT_RATIO", 1.3)
+        self.heat_vol_ratio: float = _env("HEAT_VOL_RATIO", 1.5)
+        self.heat_bonus: float = _env("HEAT_BONUS", 0.10)           # σ 单位小额加分
 
         # ---- ROE 口径保护（P1-2）----
         # 东财 clist f37 是"净资产收益率(加权)"，亏损/未盈利公司可能出现 +115% 这类
@@ -341,17 +368,24 @@ class Config:
 
 
 def weights_label(meta: dict) -> str:
-    """权重展示串（2026-12 语义：目标方差占比）。md/html/飞书/AI 共用，避免各写一套。"""
+    """权重展示串（2026-12 语义：目标方差占比，跳过权重为 0 的因子）。
+    md/html/飞书/AI 共用，避免各写一套。换手率已退出打分（w_liquidity=0 不展示）。"""
     def pct(k):
         v = meta.get(k)
         return f"{float(v) * 100:.0f}%" if isinstance(v, (int, float)) else "—"
-    if meta.get("merge_lowrisk", True):
+    if meta.get("merge_lowrisk", False):
         lr = meta.get("w_lowrisk")
         lr_s = (f"{float(lr) * 100:.0f}%" if isinstance(lr, (int, float))
-                else f"低波{pct('w_lowvol')}+低换手{pct('w_liquidity')}")
-        return f"价值{pct('w_value')}·质量{pct('w_quality')}·动量{pct('w_momentum')}·低关注度{lr_s}"
-    return (f"价值{pct('w_value')}·质量{pct('w_quality')}·动量{pct('w_momentum')}"
-            f"·低波{pct('w_lowvol')}·低换手{pct('w_liquidity')}")
+                else f"{pct('w_lowvol')}+{pct('w_liquidity')}")
+        parts = [f"价值{pct('w_value')}", f"质量{pct('w_quality')}",
+                 f"动量{pct('w_momentum')}", f"低波+低换手{lr_s}"]
+    else:
+        names = [("w_value", "价值"), ("w_quality", "质量"),
+                 ("w_momentum", "动量"), ("w_lowvol", "低波"),
+                 ("w_liquidity", "低换手")]
+        parts = [f"{n}{pct(k)}" for k, n in names
+                 if isinstance(meta.get(k), (int, float)) and float(meta[k]) > 0]
+    return "·".join(parts)
 
 
 def health_label(bt: dict) -> tuple[str, str]:

@@ -16,6 +16,7 @@ from ashare_quant.deep import chip_adjust
 from ashare_quant.factors import (add_momentum_columns, compute_factors,
                                   score_exposure, standardize, variance_attribution,
                                   weight_fingerprint)
+from ashare_quant.universe import clean_universe
 
 
 def _cfg(**kw) -> Config:
@@ -163,11 +164,70 @@ def test_score_unit_sd_and_attribution_sums_to_one():
 
 
 def test_weights_label_and_fingerprint():
-    """权重展示串与指纹：五因子语义（目标方差占比）穿透到展示层。"""
-    meta = {"w_value": 0.25, "w_quality": 0.30, "w_momentum": 0.20,
-            "w_lowvol": 0.10, "w_liquidity": 0.15, "w_lowrisk": 0.25,
-            "merge_lowrisk": True}
+    """权重展示串与指纹：四因子语义（目标方差占比），换手率退出打分不展示。"""
+    meta = {"w_value": 0.30, "w_quality": 0.40, "w_momentum": 0.15,
+            "w_lowvol": 0.15, "w_liquidity": 0.0, "w_lowrisk": 0.0,
+            "merge_lowrisk": False}
     label = weights_label(meta)
-    assert "低关注度25%" in label and "质量30%" in label
+    assert "价值30%" in label and "质量40%" in label
+    assert "动量15%" in label and "低波15%" in label
+    assert "低换手" not in label and "低关注度" not in label
     assert weight_fingerprint(_cfg()) == weight_fingerprint(_cfg())  # 稳定
-    assert score_exposure(_cfg())["f_lowrisk"] > 0  # 低波+低换手合并为一个槽位
+    assert score_exposure(_cfg())["f_liquidity"] == 0  # 换手率退出打分
+    assert score_exposure(_cfg())["f_lowvol"] > 0
+
+
+def test_liquidity_constraint_and_heat_signal():
+    """2026-12：换手率降为可交易性硬约束 + 热度抬升加分（用户确认方案）。"""
+    cfg = _cfg()
+    n = 400
+    df = pd.DataFrame({
+        "code": [f"{600000 + i}" for i in range(n)],
+        "industry": "电子", "floatcap": 1e10, "mktcap": 1.2e10, "pb": 2.0,
+        "net_profit": 1e8, "roe": 10.0, "np_yoy": 20.0, "debt": 40.0,
+        "ret_60": 10.0, "turnover": 2.0, "amplitude": 3.0,
+        "turnover20": np.linspace(0.1, 20.0, n),      # 覆盖 <0.5 与 >15 两侧
+        "turnover5": np.linspace(0.2, 25.0, n),
+        "absr20": np.full(n, 4.0),                    # 无暴涨暴跌
+    })
+    out = compute_factors(df, cfg)
+    lo = set(df.loc[df["turnover20"] < cfg.min_turnover20, "code"])
+    hi = set(df.loc[df["turnover20"] > cfg.max_turnover20, "code"])
+    oc = set(out["code"])
+    assert not (lo & oc), "换手低于下限的僵尸股未剔除"
+    assert not (hi & oc), "换手高于上限的投机股未剔除"
+
+    # 热度信号：turnover5/turnover20 ≥ heat_ratio 且量比 ≥ heat_vol_ratio → 加分
+    df2 = df.assign(vol_ratio=1.8)
+    o2 = compute_factors(df2, cfg)
+    kept = o2["turnover20"].between(cfg.min_turnover20, cfg.max_turnover20)
+    cond = (df2["turnover5"] / df2["turnover20"] >= cfg.heat_ratio)
+    assert (o2.loc[cond & kept, "heat_adj"] > 0).all(), "热度抬升未加分"
+    assert (o2.loc[~cond & kept, "heat_adj"] == 0).all(), "未抬升的也被加分"
+
+    # 暴涨暴跌剔除（InStock 低ATR成长口径：日均|涨跌| ≥ vol_cap）
+    df3 = df.assign(absr20=np.where(df["code"] == df["code"].iloc[0], 15.0, 3.0))
+    o3 = compute_factors(df3, cfg)
+    assert df3["code"].iloc[0] not in set(o3["code"]), "暴涨暴跌票未剔除"
+
+
+def test_exclude_loss_in_clean_universe():
+    """2026-12：亏损股（ROE<0 或净利<0）直接出局；数据缺失不算亏损。"""
+    cfg = _cfg()
+    base = {c: [1e8 if c == "amount" else 1.0] * 6
+            for c in ("price", "pct", "amount", "amplitude", "turnover", "pe",
+                      "pb", "mktcap", "floatcap", "ret_60", "ret_ytd", "np_yoy",
+                      "gross_margin")}
+    df = pd.DataFrame({**base,
+        "code": ["600000", "600001", "600002", "600003", "600004", "600005"],
+        "name": ["A", "B", "C", "D", "E", "F"],
+        "ipo_date": ["20150101"] * 6,
+        "roe": [10.0, -5.0, float("nan"), 15.0, 8.0, -1.0],
+        "net_profit": [1e8, -1e8, 2e8, float("nan"), 1e8, 3e8],
+        "industry": ["电子"] * 6,
+    })
+    out = clean_universe(df, cfg)
+    codes = set(out["code"])
+    assert "600001" not in codes and "600005" not in codes   # ROE<0 剔除
+    assert "600003" in codes and "600004" in codes            # 缺失不算亏损
+    assert "600002" in codes and "600000" in codes

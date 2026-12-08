@@ -135,6 +135,10 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     uni = add_momentum_columns(uni, closes, cfg)
     uni["turnover20"] = uni["code"].astype(str).str.zfill(6).map(
         lambda c: stats.get(c, {}).get("turnover20"))
+    uni["turnover5"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("turnover5"))
+    uni["absr20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("absr20"))
     cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
 
