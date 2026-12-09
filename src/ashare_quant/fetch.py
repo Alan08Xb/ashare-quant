@@ -21,6 +21,12 @@ CLIST_URL_ALT = "https://push2delay.eastmoney.com/api/qt/clist/get"
 # 因此翻页抓取时轮流换主机，不要死磕单一域名。
 CLIST_HOST_IDS = (1, 7, 13, 22, 29, 48, 64, 82, 99)
 CLIST_MIRRORS = [f"https://{n}.push2.eastmoney.com/api/qt/clist/get" for n in CLIST_HOST_IDS]
+# 个股历史 K 线（push2his）同一套编号镜像：实测编号主机解析到不同的真实 IP
+#（7/13/29→103.220.167.80，22→101.226.30.206，64/82/99→117.184.38.143，
+#  1/48→61.129.129.199），连接重置按主机/IP 分别发生，逐只 K 线也轮流换镜像。
+KLINE_HOST_IDS = (1, 7, 13, 22, 29, 48, 64, 82, 99)
+KLINE_MIRRORS = [f"https://{n}.push2his.eastmoney.com/api/qt/stock/kline/get"
+                 for n in KLINE_HOST_IDS]
 # 新浪全市场行情备用源：东财常屏蔽 GitHub Actions 机房 IP，此时换新浪（不挑机房 IP）
 SINA_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
             "Market_Center.getHQNodeData")
@@ -223,7 +229,7 @@ def fetch_kline(code: str, beg: str, end: str, market: str = None) -> pd.DataFra
         "secid": secid, "klt": 101, "fqt": 1, "beg": beg, "end": end,
         "fields1": "f1,f2,f3,f4,f5,f6",
         "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-    }).get("data")
+    }, alt_urls=KLINE_MIRRORS).get("data")
     if not data or not data.get("klines"):
         return pd.DataFrame()
     cols = ["date", "open", "close", "high", "low", "volume", "amount",
@@ -287,7 +293,7 @@ def fetch_kline_close(code: str, beg: str, end: str) -> pd.Series:
     data = _get_json(KLINE_URL, {
         "secid": f"{market}.{code}", "klt": 101, "fqt": 1, "beg": beg, "end": end,
         "fields1": "f1,f2,f3,f4,f5,f6", "fields2": "f51,f53",
-    }).get("data")
+    }, alt_urls=KLINE_MIRRORS).get("data")
     if not data or not data.get("klines"):
         return pd.Series(dtype=float)
     rows = [k.split(",") for k in data["klines"]]
