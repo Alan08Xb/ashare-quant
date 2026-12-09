@@ -37,6 +37,8 @@ class Config:
 
         # ---- 选股 ----
         self.top_n: int = _env("TOPN", 50)               # 输出前 N 名
+        # 盘中跑榜时把累计成交额折算成全日估算再卡 min_amount（否则一天两榜股票池漂移）
+        self.amount_session_scale: bool = _env("AMOUNT_SESSION_SCALE", True)
         self.coarse_top: int = _env("COARSE_TOP", 100)   # 降级路径粗筛目标：东财失败时先粗筛 N 只，再 baostock 补齐基本面后精筛出 top_n
         self.size_neutral: bool = _env("SIZE_NEUTRAL", True)  # 市值中性化（回归残差口径，用流通市值）
         self.size_buckets: int = _env("SIZE_BUCKETS", 5) # 兼容旧配置：新版用回归残差，此值不再使用
@@ -259,6 +261,9 @@ class Config:
         self.ai_base_url: str = os.environ.get("AI_BASE_URL") or "https://api.openai.com/v1"
         self.ai_api_key: str = os.environ.get("AI_API_KEY", "")
         self.ai_model: str = os.environ.get("AI_MODEL", "gpt-4o-mini")
+        # 采样温度：0 = 确定性输出（2026-12-09 修：0.4 下同票跨 run 解读不同，
+        # "优质/一般"档位翻来覆去。AI 卡一致性优先于文采）
+        self.ai_temperature: float = _env("AI_TEMPERATURE", 0.0)
         self.ai_timeout: int = _env("AI_TIMEOUT", 90)
         # 推理模型（deepseek-reasoner/nemotron-bolt 等）思考过程很长，max_tokens 太小
         # 会被思考吃光导致 content 为空——给足输出预算（默认 8192，可调 AI_MAX_TOKENS）。

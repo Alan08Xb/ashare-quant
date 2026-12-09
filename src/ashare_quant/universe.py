@@ -9,6 +9,30 @@ import pandas as pd
 
 from .config import Config
 
+# 北京时区（UTC+8，无 DST）：盘中成交额折算必须用北京时间，Actions 容器是 UTC
+_BJ = dt.timezone(dt.timedelta(hours=8))
+# 连续竞价时段（各 120 分钟）：折算"已走完多少交易时间"
+_SESSIONS = ((dt.time(9, 30), dt.time(11, 30)), (dt.time(13, 0), dt.time(15, 0)))
+
+
+def session_progress(now_bj: dt.datetime | None = None) -> float:
+    """已走完的连续竞价时间占全日（240 分钟）的比例，钳在 [0.03, 1.0]。
+
+    为什么需要它：min_amount 是"全日成交额 5000 万"口径，但盘中快照拿到的是
+    累计成交额。10:07 只有 1405 只过线、10:33 变成 1896 只（实测差 491 只），
+    rank 类因子是截面相对的 → 一天两榜整榜重洗，用户看到"两次结果完全不同"。
+    折算成全日估算（amount / progress）后再比阈值，同一只票在不同时点的判定才一致。
+    """
+    now = now_bj or dt.datetime.now(_BJ)
+    t = now.timetz().replace(tzinfo=None) if now.tzinfo else now.time()
+    done = 0
+    for start, end in _SESSIONS:
+        if t >= end:
+            done += 120
+        elif t > start:
+            done += (t.hour * 60 + t.minute) - (start.hour * 60 + start.minute)
+    return max(min(done / 240.0, 1.0), 0.03)
+
 
 def _norm_ipo(x):
     """IPO 日期统一为可解析字符串：float 整数(20261128.0)→去 .0；NaN/None→None。
@@ -30,8 +54,13 @@ def listing_days(ipo: pd.Series) -> pd.Series:
     return (pd.Timestamp(dt.date.today()) - listed).dt.days
 
 
-def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
-    """对快照做清洗，返回“可买入股票池”。"""
+def clean_universe(df: pd.DataFrame, cfg: Config,
+                   now_bj: dt.datetime | None = None) -> pd.DataFrame:
+    """对快照做清洗，返回“可买入股票池”。
+
+    now_bj: 注入当前北京时间（测试用）；None=取系统时间。盘中成交额门槛按
+    session_progress 折算成全日估算，保证同一只票在 10:07 与 10:33 判定一致。
+    """
     d = df.copy()
 
     # 数值化
@@ -73,7 +102,17 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             d = d[np_.isna() | (np_ >= 0)]
 
     # 4) 流动性门槛：成交额 / 流通市值
-    d = d[d["amount"] >= cfg.min_amount]
+    #    盘中累计成交额必须折算成全日估算再比阈值（session_progress）：直接用盘中
+    #    数字卡"全日 5000 万"会让门槛随钟表移动，同一只票 10:07 过、10:33 再过、
+    #    另一个时点又不过 → 股票池一天内漂移 30%+，rank 因子整榜重洗。
+    if "amount" in d.columns:
+        amt = pd.to_numeric(d["amount"], errors="coerce")
+        thr = cfg.min_amount
+        if cfg.amount_session_scale:
+            prog = session_progress(now_bj)
+            if prog < 1.0:
+                thr = cfg.min_amount * prog
+        d = d[amt >= thr]
     if cfg.min_float_cap > 0:
         d = d[d["floatcap"] >= cfg.min_float_cap]
 

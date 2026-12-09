@@ -24,6 +24,8 @@ import os
 
 import pandas as pd
 
+from . import history
+
 # 北京时区（UTC+8，无 DST）
 _BJ = dt.timezone(dt.timedelta(hours=8))
 
@@ -110,10 +112,17 @@ def mark_status(cfg, date: str, status: str, source: str, meta: dict, universe: 
 def save_day(cfg, date: str, *, snapshot: pd.DataFrame,
              top: pd.DataFrame, deep: pd.DataFrame | None,
              meta: dict, backtest: dict) -> None:
-    """拉取任务把当日结果全部落盘（含 manifest status=success）。"""
+    """拉取任务把当日结果全部落盘（含 manifest status=success）。
+
+    snapshot 只存 history.SNAPSHOT_COLS 里的因子输入列（2026-12-09 修）：旧实现
+    全列直存，NAS 旧代码没算 turnover20/absr20/ret_120 → 下游回退到盘中换手/ret_60
+    口径漂移。按白名单存，保证无论 NAS 侧代码新旧，因子输入列都在，Actions 侧
+    可用当前代码离线重算，分数才可比。
+    """
     d = day_dir(cfg, date)
     os.makedirs(d, exist_ok=True)
-    snapshot.to_csv(os.path.join(d, "snapshot.csv"), index=False, encoding="utf-8-sig")
+    cols = [c for c in history.SNAPSHOT_COLS if c in snapshot.columns]
+    snapshot[cols].to_csv(os.path.join(d, "snapshot.csv"), index=False, encoding="utf-8-sig")
     top.to_csv(os.path.join(d, "top.csv"), index=False, encoding="utf-8-sig")
     if deep is not None and not deep.empty:
         deep.to_csv(os.path.join(d, "deep.csv"), index=False, encoding="utf-8-sig")

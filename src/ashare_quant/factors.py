@@ -282,6 +282,8 @@ def _raw_quality(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
 
     2026-12 降维：毛利/营收同比与 ROE/净利同比高度共线（综合分与三者秩相关
     0.50/0.40/0.36），默认权重 0（仍作为诊断列与 AI 喂料保留）。列缺失自动跳过。
+    一次性损益票（oneoff_profit=True）的 roe/np_yoy 已在 compute_factors 置 NaN：
+    净利>营收 或 净利暴增但营收负增长 → 两个子因子都失真，中性处理（贡献 0）。
     """
     cfg = cfg or Config()
     parts: list[pd.Series] = []
@@ -363,16 +365,19 @@ def apply_liquidity_filter(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
       - 20 日日均|日收益| ≥ vol_cap → 暴涨暴跌票（InStock 低ATR成长同口径，
         日均巨震的题材炒作股给不出稳定排序，剔除）
     数据缺失（降级路径）一律保留——"没有数据"不等于"不合格"，下游因子归 0 中性。
+    2026-12-09 修：**只认 turnover20，绝不回退当日换手**。旧实现列缺失时回退
+    turnover，而 turnover 是盘中累计口径（早盘天然 <0.5%），把卫星化学这类
+    大盘低换手票系统性误杀（实测 10:33 快照 0.37% 被剔、同日 14:05 全日 0.6%
+    通过）。turnover20 由 K 线算、盘中几乎不漂移，缺它说明数据源没给 → 保留。
     """
     d = df.copy()
     n0 = len(d)
     t20 = _num_col(d, "turnover20")
-    t = t20 if t20.notna().any() else _num_col(d, "turnover")
     keep = pd.Series(True, index=d.index)
     if cfg.min_turnover20 > 0:
-        keep &= t.isna() | (t >= cfg.min_turnover20)
+        keep &= t20.isna() | (t20 >= cfg.min_turnover20)
     if cfg.max_turnover20 > 0:
-        keep &= t.isna() | (t <= cfg.max_turnover20)
+        keep &= t20.isna() | (t20 <= cfg.max_turnover20)
     d = d[keep]
     if cfg.exclude_volatile and "absr20" in d.columns:
         a = pd.to_numeric(d["absr20"], errors="coerce")
@@ -381,6 +386,9 @@ def apply_liquidity_filter(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         print(f"      流动性硬约束剔除 {n0 - len(d)} 只"
               f"（换手区间[{cfg.min_turnover20}%,{cfg.max_turnover20}%]"
               f"{'/暴涨暴跌' if cfg.exclude_volatile else ''}），剩 {len(d)} 只")
+    elif "turnover20" not in d.columns:
+        print("      流动性硬约束跳过：快照无 turnover20 列（旧库/降级源），"
+              "不按盘中换手误杀，全部保留")
     return d
 
 
@@ -446,12 +454,40 @@ def add_momentum_columns(df: pd.DataFrame, closes: dict,
     return out
 
 
+def flag_oneoff_profit(df: pd.DataFrame) -> pd.Series:
+    """识别一次性损益票（质量因子防失真，2026-12-09）。
+
+    判据（任一命中即标 True）：
+      1) 净利 > 营收（营收>0 时）——营业外收益/出售资产等非经常性损益主导利润，
+         最典型：好想你 2026Q3 净利 11.7 亿 > 营收 10.3 亿、np_yoy +24939%；
+      2) 净利同比 >200% 且 营收同比 <0 ——利润与营收严重背离，增长不可持续。
+    命中后 compute_factors 会把 roe/np_yoy 置 NaN：ROE 与净利同比由同一笔
+    一次性收益推高，双双失真，质量因子中性化比"当真"更稳。
+    """
+    npf = _num_col(df, "net_profit")
+    rev = _num_col(df, "revenue")
+    npy = _num_col(df, "np_yoy")
+    revy = _num_col(df, "revenue_yoy")
+    flag = pd.Series(False, index=df.index, dtype=bool)
+    if npf.notna().any() and rev.notna().any():
+        flag |= (npf > rev) & (rev > 0)
+    if npy.notna().any() and revy.notna().any():
+        flag |= (npy > 200) & (revy < 0)
+    return flag.fillna(False)
+
+
 def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) -> pd.DataFrame:
     """输入清洗后的股票池，输出带各因子分与综合分的 DataFrame。
 
     vol_map: {code: 年化波动率 float}（fetch_pool_kline_stats 的产物）。
     """
     d = df.copy()
+
+    # 一次性损益票：净利>营收 或 净利暴增但营收负增长 → roe/np_yoy 置 NaN（质量中性）。
+    # 必须在 ROE 口径保护与打分之前做，否则失真值会先进 winsorize/中性化。
+    d["oneoff_profit"] = flag_oneoff_profit(d)
+    if d["oneoff_profit"].any():
+        d.loc[d["oneoff_profit"], ["roe", "np_yoy"]] = np.nan
 
     # ROE 口径保护（P1-2）：f37 异常值（亏损/未盈利公司的 +115% 等，与 F10 ROEJQ
     # 打架）超出 [clamp_min, clamp_max] → NaN，质量因子只对剩余子因子归一化。

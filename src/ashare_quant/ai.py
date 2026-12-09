@@ -160,7 +160,7 @@ def _call(cfg: Config, prompt: str) -> str:
         json={"model": cfg.ai_model,
               "messages": [{"role": "system", "content": _SYSTEM},
                            {"role": "user", "content": prompt}],
-              "temperature": 0.4, "max_tokens": cfg.ai_max_tokens},
+              "temperature": cfg.ai_temperature, "max_tokens": cfg.ai_max_tokens},
         timeout=cfg.ai_timeout,
     )
     r.raise_for_status()
@@ -223,17 +223,29 @@ def _find_dup_codes(text: str) -> list[tuple[str, list[str]]]:
     return [(c, ts) for c, ts in loc.items() if len(ts) > 1]
 
 
-def _call_consistent(cfg: Config, prompt: str, view: str) -> str:
-    """调用并校验分档互斥：同一代码出现在多个分档时，带纠正提示重试一次。"""
+def _call_consistent(cfg: Config, prompt: str, view: str,
+                     groups: dict | None = None) -> str:
+    """调用并校验：①分档互斥（同代码不跨段）；②与规则档位一致（2026-12-09）。
+
+    违规时带纠正提示重试一次（两轮制：次数限制防模型反复横跳白烧 token）。
+    """
     text = _call(cfg, prompt)
     dups = _find_dup_codes(text)
-    if not dups:
+    bad = _verify_grades(text, groups) if groups else []
+    if not dups and not bad:
         return text
-    detail = "；".join(f"{c}(同时出现在: {'/'.join(ts)})" for c, ts in dups)
-    print(f"[ai] {view} 分档重复: {detail}，带纠正重试一次", file=sys.stderr)
-    fix = (f"检查发现你的输出把同一只股票放进了多个分档：{detail}。"
-           "请修正：每只股票只能出现在一个分档里，按最严重特征归类，"
-           "删除重复点名，其余内容保持不变。直接输出修正后的完整内容，不要解释。")
+    parts = []
+    if dups:
+        parts.append("同一只股票放进了多个分档：" + "；".join(
+            f"{c}(同时出现在: {'/'.join(ts)})" for c, ts in dups))
+    if bad:
+        parts.append("档位与规则不符：" + "；".join(bad))
+    detail = "；".join(parts)
+    print(f"[ai] {view} 分档校验失败: {detail}，带纠正重试一次", file=sys.stderr)
+    fix = (f"检查发现你的输出违规：{detail}。"
+           "请修正：每只股票只能出现在一个分档里，且档位必须与给定的规则档位一致"
+           "（不得把'有雷'写成'优质'或跨档），删除重复点名，其余内容保持不变。"
+           "直接输出修正后的完整内容，不要解释。")
     return _call(cfg, prompt + "\n\n" + fix)
 
 
@@ -241,6 +253,123 @@ def _header(meta: dict) -> str:
     return (f"股票池：{meta.get('universe','')}；因子权重（目标方差占比）："
             f"{weights_label(meta)}；"
             f"默认剔除板块：{meta.get('exclude_industry','无')}")
+
+
+# ---- 基本面档位规则（2026-12-09 修：档位判定收归规则，AI 只写理由） ----
+# 背景：旧实现让 LLM 分"优质/一般/有雷"，temperature=0.4 + 候选池相关 → 同一只票
+# 两次解读跨档（鸿富诚 榜一"优质"、榜二"一般"，数据没变）。档位是硬分类，规则可判，
+# 不该交给采样有随机性的模型；LLM 保留"给理由"的职责。
+
+
+def _fnum(x) -> float | None:
+    """宽松数值化：None/NaN/非数值 → None（供规则分档判空，不抛错）。"""
+    try:
+        v = float(x)
+        return None if v != v else v
+    except (TypeError, ValueError):
+        return None
+
+
+def grade_stock(row: dict) -> str:
+    """按深度/快照字段规则分档：优质 / 一般 / 有雷（跨 run 可复现）。
+
+    雷区优先，命中任一即"有雷"：
+      ROE<0 / 现金流(现金含量)<0 / 负债率>70% / 商誉>20% / 净利同比<-20%
+    优质需同时满足：
+      ROE 达标年数≥2（缺 roe_years 的速览行退而求其次：ROE≥15% 且 净利同比≥0）
+      + 现金流≥0.8（缺省不拦）+ 毛利≥25%（缺省不拦）
+      + 负债率≤60%（缺省不拦）+ 商誉<10%（缺省不拦）
+    其余：一般。
+    """
+    roe_years = _fnum(row.get("roe_years"))
+    roe = _fnum(row.get("roe"))
+    cash = _fnum(row.get("cash_ratio"))
+    debt = _fnum(row.get("debt"))
+    gw = _fnum(row.get("goodwill_ratio"))
+    gm = _fnum(row.get("gross_margin"))
+    npy = _fnum(row.get("np_yoy"))
+    if roe is not None and roe < 0:
+        return "有雷"
+    if cash is not None and cash < 0:
+        return "有雷"
+    if debt is not None and debt > 0.70:
+        return "有雷"
+    if gw is not None and gw > 0.20:
+        return "有雷"
+    if npy is not None and npy < -20:
+        return "有雷"
+    if roe_years is not None and roe_years >= 2:
+        ok = ((cash is None or cash >= 0.8) and (gm is None or gm >= 25)
+              and (debt is None or debt <= 0.6) and (gw is None or gw < 0.1))
+        return "优质" if ok else "一般"
+    if roe is not None and roe >= 15 and (npy is None or npy >= 0) and (gm is None or gm >= 25):
+        return "优质"
+    return "一般"
+
+
+def grade_groups(top: list[dict], deep: list[dict]) -> dict[str, list[tuple[str, str]]]:
+    """top/deep → {档位: [(名称, 代码), ...]}。深检行优先（数字最全）。"""
+    dmap: dict[str, dict] = {}
+    for r in deep:
+        c = str(r.get("code", "")).zfill(6)
+        dmap.setdefault(c, r)
+    groups = {"优质": [], "一般": [], "有雷": []}
+    for r in top:
+        c = str(r.get("code", "")).zfill(6)
+        name = str(r.get("name", ""))
+        groups[grade_stock(dmap.get(c, r))].append((name, c))
+    return groups
+
+
+def _grades_to_text(groups: dict[str, list[tuple[str, str]]]) -> str:
+    return "\n".join(
+        f"{k}（{len(v)}只）：" + "、".join(f"{n}({c})" for n, c in v)
+        for k, v in groups.items())
+
+
+def _verify_grades(text: str, groups: dict[str, list[tuple[str, str]]]) -> list[str]:
+    """核对 LLM 输出分档与规则档位是否一致：返回违规描述列表（空=合规）。
+
+    段落按独立行标题切（复用 _DUP_SEC_RE 的分段口径），按标题关键词归属档位。
+    速览行 LLM 可能不点名（规则允许漏点名，只查"点错名"）。
+    """
+    want: dict[str, str] = {}
+    for g, lst in groups.items():
+        for name, c in lst:
+            want[c] = g
+    if not want:
+        return []
+    sections: list[tuple[str, str]] = []
+    cur_title, cur = "", []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if _DUP_SEC_RE.search(s):
+            if cur:
+                sections.append((cur_title, "\n".join(cur)))
+            cur_title, cur = s[:30], [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        sections.append((cur_title, "\n".join(cur)))
+    bad = []
+    for code, g in want.items():
+        hit = None
+        for title, body in sections:
+            if code in _DUP_CODE_RE.findall(body):
+                hit = title
+                break
+        if hit is None:
+            continue                      # 未点名 → 不追究
+        if not any(k in hit for k in ("优质", "一般", "有雷")):
+            continue                      # 非档位段（如"说明"）→ 不追究
+        if "优质" in hit and g == "优质":
+            continue
+        if "一般" in hit and g == "一般":
+            continue
+        if "有雷" in hit and g == "有雷":
+            continue
+        bad.append(f"{code}（规则={g}，输出={hit}）")
+    return bad
 
 
 def single_pass(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
@@ -260,19 +389,22 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
             + "\n\n" + _DATA_NOTE)
 
     # ---- 第一轮：两个独立视角 ----
+    # 基本面档位由规则判定（可复现），LLM 只写理由、不得改档位；违规则纠正重试。
+    groups = grade_groups(top, deep)
     p_fund = (
-        "【基本面分析师】只看质地：ROE 持续性、现金流/净利、毛利、成长、雷区。"
-        f"候选前 {cfg.ai_deep_top} 只为重点（数字最全），其余按速览行归类即可。"
-        "把候选分为 优质 / 一般 / 有雷 三档，各点名并给一句理由。不要讨论买点。"
-        "硬性要求：每只股票只能分入一个档位，严禁重复出现在多个档位；"
-        "若同时符合多个档位特征，按最严重的一档归类。\n\n" + data)
+        "【基本面分析师】档位已由规则判定（见下），你**必须沿用，不得改动档位**，"
+        "只需为每只被点名的股票写一句理由（引用数据）。不要讨论买点。\n"
+        "规则档位：\n" + _grades_to_text(groups) + "\n\n"
+        "请按 优质 / 一般 / 有雷 三节输出，每只一句理由。硬性要求："
+        "每只股票只能出现在一个档位，严禁重复点名；按给定档位归类，不得自行跨档。\n\n"
+        + data)
     p_tech = (
         "【技术与筹码分析师】只看买点与筹码位置：均线/量能、获利盘比例、价格相对筹码成本线。"
         f"候选前 {cfg.ai_deep_top} 只为重点（数字最全），其余按速览行归类即可。"
         "特别指出：哪些是主力浮盈巨大的追高票（接盘风险大），哪些是基本面尚可但主力浮盈小或浮亏的低位机会。"
         "不要讨论财报质量。\n\n" + data)
     try:
-        fund_view = _call_consistent(cfg, p_fund, "基本面视角")
+        fund_view = _call_consistent(cfg, p_fund, "基本面视角", groups)
     except Exception as e:
         print(f"[ai] 基本面视角失败: {e}", file=sys.stderr)
         fund_view = f"（基本面分析失败：{e}）"

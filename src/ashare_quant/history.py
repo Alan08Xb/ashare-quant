@@ -23,7 +23,8 @@ SNAPSHOT_COLS = [
     "code", "name", "industry", "price", "pct", "amount", "turnover",
     "pe", "pb", "mktcap", "floatcap", "ret_60", "ret_ytd", "roe",
     "gross_margin", "np_yoy", "revenue_yoy", "debt", "net_profit",
-    "ret_120", "ret_20", "turnover20",
+    "ret_120", "ret_20", "turnover20", "turnover5", "absr20", "heat_adj",
+    "oneoff_profit",
     "f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity", "f_lowrisk",
     "f_industry", "score", "rank", "wfp",
 ]

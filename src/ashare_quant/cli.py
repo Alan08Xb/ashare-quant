@@ -321,6 +321,24 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
     """当日数据仓库已更新 → 100% 从库拉取，纯本地渲染（零网络、秒级）。"""
     data = dailydb.load_day(cfg, day)
     top, deep, meta, bt = data["top"], data["deep"], data["meta"], data["backtest"]
+    # 数据快照时间（manifest）→ 报告头展示：盘中每次跑榜是"几点第几版"
+    m = dailydb.load_manifest(cfg, day)
+    if m.get("updated_at"):
+        meta["data_time"] = m["updated_at"]
+    # 模型版本守卫：库权重指纹 ≠ 当前代码 = NAS 跑的是旧版，榜单与新模型不可比。
+    # 2026-12-09 事故根因：NAS 停在 12-07 旧代码（meta 权重 1.0/1.5/1.0/0.5），
+    # 主链路"从库渲染"整榜都是旧模型产物。这里至少大声警告，不再静默。
+    try:
+        cur_wfp = weight_fingerprint(cfg)
+        if meta.get("wfp") and meta.get("wfp") != cur_wfp:
+            print(f"!! 库权重指纹 {meta.get('wfp')} ≠ 当前代码 {cur_wfp}："
+                  f"data/dailydb 是旧版代码产物，榜单与 HEAD 模型不可比，"
+                  f"请升级 NAS 部署（git pull + 重装 venv）", file=sys.stderr)
+        elif not meta.get("wfp"):
+            print("!! 库 meta 无权重指纹（wfp）＝ NAS 跑的是 2026-12-08 前的旧代码，"
+                  "榜单分数与新模型不可比，请升级 NAS 部署", file=sys.stderr)
+    except Exception:
+        pass
     if top.empty:
         print("!! 数据仓库 manifest=success 但 top 为空（落盘不完整），无法出报告。",
               file=sys.stderr)

@@ -35,17 +35,28 @@ FMT = {
 }
 
 
-def norm_score(s: pd.Series) -> pd.Series:
-    """0-100 相对强度分：min-max 归一化（保留分差信息）。
+def norm_score(s: pd.Series, clip_sigma: float = 2.5) -> pd.Series:
+    """0-100 相对强度分：截尾（±2.5σ）后 min-max 归一化（保留分差信息）。
 
     z 分加权和的绝对值没有业务含义（均值 0），用户看 2~6 的小数会误以为"分数变低"。
-    归一化到 0-100 后"分数"变成相对强度。md/html/飞书三处 renderer 统一调用本函数，
-    避免各写一套口径（新列穿 renderer 的老坑）。
+    归一化到 0-100 后"分数"变成**榜内相对强度**——第一名恒为 100、榜末接近 0，
+    分差 = z 差在榜内极差上的等比拉伸，不是"绝对质量分"。
+
+    为什么先截尾：min-max 对单个异常值敏感。2026-12-09 实测旧模型 top1 7.70 vs
+    top2 6.21（一次性损益票把质量因子顶到 +4.4σ），直接 min-max 显示 100 vs 64.6，
+    观感像"断崖"。截尾把上界压到 mean+2.5σ（超出部分钳回上界，恒 ≤100），
+    同时上界不得低于第二名（保序：显示分不出现"第 1 名 < 第 2 名"的倒挂）。
     """
     s = pd.to_numeric(s, errors="coerce")
+    m, sd = s.mean(), s.std(ddof=0)
     lo, hi = s.min(), s.max()
+    if pd.notna(sd) and sd > 0 and clip_sigma > 0:
+        hi = min(hi, m + clip_sigma * sd)
+        second = s.nlargest(2).iloc[1] if s.notna().sum() >= 2 else lo
+        hi = max(hi, second)          # 保序：截尾后上界不低于第二名
     if pd.isna(lo) or not (hi > lo):
         return pd.Series(0.0, index=s.index)
+    s = s.clip(lo, hi)                # 超出 [lo, hi] 的钳回边界，保证输出恒在 0-100
     return (s - lo) / (hi - lo) * 100.0
 
 
@@ -86,8 +97,10 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         f"# A股多因子选股 · {now}",
         "",
         f"> **股票池**：{meta.get('universe','')}  ",
-        f"> **因子权重**（目标方差占比）：{weights_label(meta)}  "
-        f"（市值中性化：{'开' if meta.get('size_neutral') else '关'} · 行业上限："
+        f"> **因子权重**（目标方差占比）：{weights_label(meta)}  ",
+        f"> **0-100 分为榜内相对强度**（第一名恒 100，非绝对质量分；已按 ±2.5σ 截尾）  ",
+        f"> **数据快照**：{meta.get('data_time','—')}（盘中每次跑榜会刷新，与上一榜的数字可能不同）  ",
+        f"> **市值中性化**：{'开' if meta.get('size_neutral') else '关'} · **行业上限**："
         f"{meta.get('industry_cap') or 0:.0%}）",
         "",
     ]
@@ -351,6 +364,8 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
 <h1>A股多因子选股 <small>更新于 {now}</small></h1>
 <div class="meta">
   <span>股票池：{meta.get('universe','')}</span>
+  <span>数据快照：{meta.get('data_time','—')}</span>
+  <span>0-100分为榜内相对强度（非绝对分）</span>
   <span>市值中性化：{'开' if meta.get('size_neutral') else '关'}</span>
   <span>权重（目标方差占比）：{weights_label(meta)}</span>
   <span>行业上限：{meta.get('industry_cap') or 0:.0%}</span>
