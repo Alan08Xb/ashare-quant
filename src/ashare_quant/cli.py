@@ -139,6 +139,8 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         lambda c: stats.get(c, {}).get("turnover5"))
     uni["absr20"] = uni["code"].astype(str).str.zfill(6).map(
         lambda c: stats.get(c, {}).get("absr20"))
+    uni["amt20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("amt20"))
     cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import sys
 import time
+import datetime as dt
 from typing import Any
 
 import pandas as pd
@@ -404,6 +405,16 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
                 if len(kf) >= 5:
                     rec["turnover20"] = float(kf.tail(window).mean())
                     rec["turnover5"] = float(kf.tail(5).mean())
+                # 20 日均成交额（元）：结构化流动性口径，权威门槛用（min_amount）。
+                # 盘中 K 线最后一根是"今日部分成交"，计入会系统性低估 → 剔除当日 bar；
+                # 新股历史不足 5 根不给值（下游视为未知→保留，不用盘中速率猜）。
+                amt = pd.to_numeric(k.get("amount"), errors="coerce")
+                if amt is not None and amt.notna().sum() >= 5:
+                    days = pd.to_datetime(k["date"], errors="coerce").dt.date
+                    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+                    hist = amt[amt.notna().values & (days < today).values]
+                    if len(hist) >= 5:
+                        rec["amt20"] = float(hist.tail(window).mean())
                 # 20 日日均|日收益|（%）：暴涨暴跌剔除（InStock 低ATR成长口径）
                 r = close.pct_change().dropna().abs() * 100.0
                 if len(r) >= 10:

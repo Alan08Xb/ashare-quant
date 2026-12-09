@@ -101,17 +101,18 @@ def clean_universe(df: pd.DataFrame, cfg: Config,
             np_ = pd.to_numeric(d["net_profit"], errors="coerce")
             d = d[np_.isna() | (np_ >= 0)]
 
-    # 4) 流动性门槛：成交额 / 流通市值
-    #    盘中累计成交额必须折算成全日估算再比阈值（session_progress）：直接用盘中
-    #    数字卡"全日 5000 万"会让门槛随钟表移动，同一只票 10:07 过、10:33 再过、
-    #    另一个时点又不过 → 股票池一天内漂移 30%+，rank 因子整榜重洗。
+    # 4) 流动性门槛：成交额（粗筛）
+    #    权威门槛是 factors.apply_liquidity_filter 里的 20 日均成交额（amt20，零漂移）；
+    #    这里只做粗筛：盘中累计成交额折算成全日估算后仍远低于 min_amount 的明显垃圾股
+    #    先剔掉，×amount_coarse_ratio(默认 0.5) 容忍线性外推误差（早盘放量集中在开盘
+    #    半小时，线性折算会高估全日额；粗筛必须宽松，宁可放过。
     if "amount" in d.columns:
         amt = pd.to_numeric(d["amount"], errors="coerce")
         thr = cfg.min_amount
         if cfg.amount_session_scale:
             prog = session_progress(now_bj)
             if prog < 1.0:
-                thr = cfg.min_amount * prog
+                thr = cfg.min_amount * prog * cfg.amount_coarse_ratio
         d = d[amt >= thr]
     if cfg.min_float_cap > 0:
         d = d[d["floatcap"] >= cfg.min_float_cap]

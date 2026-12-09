@@ -378,6 +378,12 @@ def apply_liquidity_filter(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         keep &= t20.isna() | (t20 >= cfg.min_turnover20)
     if cfg.max_turnover20 > 0:
         keep &= t20.isna() | (t20 <= cfg.max_turnover20)
+    # 成交额权威门槛：20 日均额（结构化流动性，与钟表无关）。用日均而不是
+    # 当日额，是因为单日额受一次性因素（大宗、指数调仓、涨停放量）污染，
+    # 明天又换一个口径 → 门槛天天跳。amt20 缺失（新股历史<5根）保留。
+    a20 = _num_col(d, "amt20")
+    if cfg.min_amount > 0 and a20.notna().any():
+        keep &= a20.isna() | (a20 >= cfg.min_amount)
     d = d[keep]
     if cfg.exclude_volatile and "absr20" in d.columns:
         a = pd.to_numeric(d["absr20"], errors="coerce")

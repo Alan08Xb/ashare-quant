@@ -39,6 +39,9 @@ class Config:
         self.top_n: int = _env("TOPN", 50)               # 输出前 N 名
         # 盘中跑榜时把累计成交额折算成全日估算再卡 min_amount（否则一天两榜股票池漂移）
         self.amount_session_scale: bool = _env("AMOUNT_SESSION_SCALE", True)
+        # 粗筛折让系数：clean_universe 用「盘中折算额 × 0.5」只剔明显垃圾股，
+        # 权威门槛是 20 日均成交额 amt20（apply_liquidity_filter，零漂移、无外推误差）
+        self.amount_coarse_ratio: float = _env("AMOUNT_COARSE_RATIO", 0.5)
         self.coarse_top: int = _env("COARSE_TOP", 100)   # 降级路径粗筛目标：东财失败时先粗筛 N 只，再 baostock 补齐基本面后精筛出 top_n
         self.size_neutral: bool = _env("SIZE_NEUTRAL", True)  # 市值中性化（回归残差口径，用流通市值）
         self.size_buckets: int = _env("SIZE_BUCKETS", 5) # 兼容旧配置：新版用回归残差，此值不再使用

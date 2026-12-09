@@ -93,6 +93,29 @@ def test_liquidity_filter_uses_turnover20_when_present():
     assert len(out) == 4           # 仅 0.3% 低于下限被剔（8% 仍在 15% 上限内）
 
 
+def test_liquidity_filter_uses_amt20_gate():
+    """成交额权威门槛用 20 日均额：日均不足 5000 万剔除；缺值（新股）保留。"""
+    cfg = Config()
+    df = _mini_df(3)
+    df["amt20"] = [4e7, 6e7, np.nan]      # 4000万剔 / 6000万留 / 未知留
+    out = apply_liquidity_filter(df, cfg)
+    assert len(out) == 2
+    assert df["code"].iloc[0] not in set(out["code"])
+
+
+def test_clean_universe_coarse_gate_half_ratio():
+    """粗筛 ×0.5 折让：折算额略低于全日门槛的票不再被早盘钟表误杀；远低于的仍剔。"""
+    cfg = Config()
+    bj = dt.timezone(dt.timedelta(hours=8))
+    now = dt.datetime(2026, 12, 9, 10, 7, tzinfo=bj)   # prog≈0.154
+    df = _mini_df(2)
+    # 500万 / 0.154 ≈ 3243万 全日估算：< 5000万（权威门槛会拦）但 > 2500万（粗筛放行）
+    df.loc[0, "amount"] = 5e6
+    df.loc[1, "amount"] = 2e6          # 2e6/0.154≈1297万 < 2500万 → 粗筛剔
+    out = clean_universe(df.copy(), cfg, now_bj=now)
+    assert list(out["code"]) == [df["code"].iloc[0]]
+
+
 # ---------- P5：一次性损益识别 ----------
 
 def test_flag_oneoff_net_profit_gt_revenue():
