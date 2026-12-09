@@ -365,7 +365,7 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
 <div class="meta">
   <span>股票池：{meta.get('universe','')}</span>
   <span>数据快照：{meta.get('data_time','—')}</span>
-  <span>0-100分为榜内相对强度（非绝对分）</span>
+  <span>0-100分为榜内相对强度（±2.5σ截尾，非绝对分）</span>
   <span>市值中性化：{'开' if meta.get('size_neutral') else '关'}</span>
   <span>权重（目标方差占比）：{weights_label(meta)}</span>
   <span>行业上限：{meta.get('industry_cap') or 0:.0%}</span>
