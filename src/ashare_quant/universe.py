@@ -61,6 +61,17 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     d["days_listed"] = days_listed
     d = d[(days_listed.isna()) | (days_listed >= cfg.min_listing_days)]
 
+    # 3a) 剔除亏损股（2026-12 用户确认）：ROE<0 或净利润<0 → 直接出局。
+    # 质量因子 40% 权重下，低质量票仍会被价值/动量顶进榜单（实测 Top15 曾现
+    # ROE -7.75% 的造纸股），亏损股必须硬剔除。数据缺失（NaN）不剔除。
+    if cfg.exclude_loss:
+        if "roe" in d.columns:
+            r = pd.to_numeric(d["roe"], errors="coerce")
+            d = d[r.isna() | (r >= 0)]
+        if "net_profit" in d.columns:
+            np_ = pd.to_numeric(d["net_profit"], errors="coerce")
+            d = d[np_.isna() | (np_ >= 0)]
+
     # 4) 流动性门槛：成交额 / 流通市值
     d = d[d["amount"] >= cfg.min_amount]
     if cfg.min_float_cap > 0:
@@ -103,11 +114,12 @@ def clean_universe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
 
 
 def _is_limit_up(d: pd.DataFrame) -> pd.Series:
-    """按板块判断是否涨停。深主板/沪主板 10%，创业板/科创板 20%。"""
+    """按板块判断是否涨停。深主板/沪主板 10%，创业板/科创板 20%，北交所 30%。"""
     pct = d["pct"].clip(lower=0)
     code = d["code"].astype(str)
     is_gem_star = code.str.startswith(("300", "301", "688", "689"))
-    lim = np.where(is_gem_star, 19.5, 9.8)
+    is_bj = code.str.match(r"^(43|83|87|92)\d{4}$")
+    lim = np.where(is_gem_star, 19.5, np.where(is_bj, 29.5, 9.8))
     # 留 0.5% 容差：实际离涨停价差在 0.3% 以内视为涨停附近
     return (lim - pct) <= 0.3
 

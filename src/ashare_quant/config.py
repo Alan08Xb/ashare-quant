@@ -24,6 +24,10 @@ class Config:
         self.incl_bj: bool = _env("INCL_BJ", False)      # 是否包含北交所（默认排除，流动性差）
         self.min_listing_days: int = _env("MIN_LISTING_DAYS", 180)  # 排除上市不足 N 天（次新；IPO 首日无涨跌幅的暴涨会污染动量因子，60→180）
         self.exclude_st: bool = _env("EXCLUDE_ST", True) # 排除 ST / *ST / 退市
+        # 剔除亏损股（2026-12 用户确认）：ROE<0 或净利<0 → 出局。质量因子 40% 权重下
+        # 低质量票仍会被价值/动量顶进榜单（实测 Top15 曾现 ROE -7.75% 造纸股），
+        # 亏损股必须硬剔除；数据缺失（NaN）不算亏损、不剔除。
+        self.exclude_loss: bool = _env("EXCLUDE_LOSS", True)
         self.min_amount: float = _env("MIN_AMOUNT", 5e7) # 单日成交额下限(元)，流动性门槛，默认 5000 万
         self.min_float_cap: float = _env("MIN_FLOAT_CAP", 0.0)      # 流通市值下限(元)，默认不限
         self.exclude_negative_equity: bool = _env("EXCLUDE_NEG_EQUITY", True)  # 排除净资产为负(资不抵债)：其 ROE/PE 无意义
@@ -34,27 +38,55 @@ class Config:
         # ---- 选股 ----
         self.top_n: int = _env("TOPN", 50)               # 输出前 N 名
         self.coarse_top: int = _env("COARSE_TOP", 100)   # 降级路径粗筛目标：东财失败时先粗筛 N 只，再 baostock 补齐基本面后精筛出 top_n
-        self.size_neutral: bool = _env("SIZE_NEUTRAL", True)  # 市值中性化：在市值分位内去均值，消除大小盘偏差
-        self.size_buckets: int = _env("SIZE_BUCKETS", 5) # 市值分位数量
+        self.size_neutral: bool = _env("SIZE_NEUTRAL", True)  # 市值中性化（回归残差口径，用流通市值）
+        self.size_buckets: int = _env("SIZE_BUCKETS", 5) # 兼容旧配置：新版用回归残差，此值不再使用
+        # 行业中性化所需的最小行业样本数：少于该数的行业不做哑变量（样本太窄，残差全是噪声）
+        self.industry_min_n: int = _env("INDUSTRY_MIN_N", 10)
+        # 组合约束：单行业最多占 Top 的 N 比例（0=关闭）。因子行业中性化只保证"行业内比较"，
+        # 不限制组合里放多少只同行业票——旧版 Top50 曾出现 11 只银行（22%）的隐性行业押注。
+        self.industry_cap_ratio: float = _env("INDUSTRY_CAP_RATIO", 0.20)
+        self.industry_cap_min: int = _env("INDUSTRY_CAP_MIN", 2)   # 小 Top（如 TOPN=5）时至少允许 N 只
 
-        # 因子权重（价值 / 质量 / 动量 / 低波动 / 流动性），合计 1.0
-        # 2026-12 重构：动量权重 1.0→0.15（A股短周期反转、单期60日动量有效性弱且肥尾
-        # 偷权重——原 1.0 的方差贡献 30%+ 与质量 1.5 持平）；质量 0.40 主导；
-        # 新增流动性因子（低换手溢价，A股实证稳定负向）。质量权重 0.40：
-        # 拉高对高 ROE/高毛利公司的偏好，削弱银行“低 PE/PB 天然占优”的影响。
-        self.w_value: float = _env("W_VALUE", 0.25)
+        # ---- 因子权重：语义 = 目标方差占比（variance share），不是线性加权系数 ----
+        # 旧语义（线性系数）与实际影响力严重脱节：权重 0.40 vs 0.25，方差占比却是
+        # 0.40²/0.25²=2.56 倍，再叠加中性化后各因子 sd 不齐（0.69~0.87），实测质量
+        # 因子吃掉综合分 63% 的方差、动量只占 10%——名义五因子实际是"质量单因子"。
+        # 现语义：这四个数 = 想要的目标方差占比，内部换算 exposure = sqrt(target)，
+        # 且因子在"去极值→中性化→秩正态化"后按构造为单位 sd，故方差占比≈target。
+        # 实际占比每次 run 都会打印（variance_attribution），可用它校验标定。
+        # 标定依据（A股 20 日持有 + 日频重排、结合本仓库实测 IC 与因子相关性）：
+        #   质量 0.40：长期最稳的溢价来源（ROE 水平+净利同比+低负债）；子因子已降维，
+        #              共线不再虚增方差，故给到上限 40%（**必须配合亏损股剔除**，否则
+        #              低质量票会被价值/动量顶进榜单）。
+        #   价值 0.30：BP/EP 与质量相关性低（ρ≈0.18，实测），是真正的分散来源；A股
+        #              2019-2021 弱、2022 后强，中长期有效。
+        #   动量 0.15：12-1 剔了近月反转后才有效，但方差大、易被题材切换打断，只给
+        #              15%——权重降低同时削弱了"追高"倾向。
+        #   低波 0.15：防御端 alpha（低波异象，A股散户结构下稳定）；与价值 ρ=0.53
+        #              有重叠，所以不能再高。
+        # 换手率/流动性不再当 alpha（2026-12 修订）：低换手溢价 A股 2017 后衰减、
+        # 与低波 ρ=0.60 重复计分、低换手票实盘容量差。改为可交易性硬约束
+        # （min/max_turnover20 + min_amount），"关注度"只以放量抬升 heat_bonus 做
+        # 小额加分，不再按换手率水平线性打分。
+        self.w_value: float = _env("W_VALUE", 0.30)
         self.w_quality: float = _env("W_QUALITY", 0.40)
         self.w_momentum: float = _env("W_MOMENTUM", 0.15)
-        self.w_lowvol: float = _env("W_LOWVOL", 0.10)     # 低波动（历史60日真实波动率）
-        self.w_liquidity: float = _env("W_LIQUIDITY", 0.10)  # 流动性（20日换手率均值，负向=低换手溢价）
+        self.w_lowvol: float = _env("W_LOWVOL", 0.15)
+        self.w_liquidity: float = _env("W_LIQUIDITY", 0.0)   # 已降为约束，权重默认 0
+        # 低波与低换手合并槽位：默认关闭（换手率已退出打分）；True 可复现旧口径做 A/B。
+        self.merge_lowrisk: bool = _env("MERGE_LOWRISK", False)
 
-        # 质量因子内部子因子权重（对存在的列归一化后加权）：ROE/毛利/净利同比 1，
-        # 营收同比/资产负债率 0.5。负债率负向（低负债质地好）。列缺失自动跳过。
+        # 质量因子内部子因子权重（对存在的列归一化后加权）。
+        # 2026-12 降维：ROE / 毛利 / 净利同比 / 营收同比 本质都是"当期盈利能力"，
+        # 实测综合分与三者的秩相关 0.50/0.40/0.36——共线指标各给一票等于同一信号
+        # 投 3.5 次。默认只留 ROE（水平）+ 净利同比（成长）+ 负债率（杠杆）三项，
+        # 毛利/营收同比权重置 0（仍计算、仍进档案与 AI 喂料，作为诊断而非打分项；
+        # 想恢复给它们非零权重即可，或等 deepbt 验证后再启用）。
         self.quality_w: dict[str, float] = {
             "roe": _env("QUALITY_W_ROE", 1.0),
-            "gross_margin": _env("QUALITY_W_GM", 1.0),
-            "np_yoy": _env("QUALITY_W_NP", 1.0),
-            "revenue_yoy": _env("QUALITY_W_REV", 0.5),   # f41 营收同比（最近季度）
+            "gross_margin": _env("QUALITY_W_GM", 0.0),
+            "np_yoy": _env("QUALITY_W_NP", 0.5),
+            "revenue_yoy": _env("QUALITY_W_REV", 0.0),   # f41 营收同比（最近季度）
             "debt": _env("QUALITY_W_DEBT", 0.5),         # f57 资产负债率（最近季度），取负
         }
 
@@ -88,7 +120,9 @@ class Config:
         # 可按 score_adj 排进 Top。这里对硬雷区统一扣 risk_penalty，把它压出榜单，
         # 与清洗层剔 ST/负净资产的口径一致：雷区不是提示，是要付出排序代价。
         # 2026-12：权重 4.0→1.0 后所有深检离散加成 ÷4 重标度（否则加成会主宰排名）。
-        self.risk_penalty: float = _env("RISK_PENALTY", 0.5)   # 硬雷区对 score_adj 的扣分
+        # 硬雷区是排序代价而非提示：0.8 ≈ 综合分 0.7σ（score sd 由秩化后约 1.1），
+        # 足以把"高分但踩雷"的票压出前 50，又不至于一票否决。
+        self.risk_penalty: float = _env("RISK_PENALTY", 0.8)   # 硬雷区对 score_adj 的扣分
 
         # 因子相关性诊断：run 时打印价值/质量/动量/低波两两相关，暴露隐性重复计分。
         self.print_factor_corr: bool = _env("PRINT_FACTOR_CORR", True)
@@ -132,6 +166,10 @@ class Config:
         # 单日振幅噪声）；仅当 vol_map 全空才回退当日振幅代理（见 factors._raw_lowvol）。
         self.vol_kline_deadline: int = _env("VOL_KLINE_DEADLINE", 240)
         self.vol_annualize: float = _env("VOL_ANNUALIZE", 252.0)  # 年化因子
+        # K 线回看自然日：ret_120(120 交易日) 需要 ≥121 根，A股 1 自然年≈244 交易日。
+        # 200 自然日只有 ~135 根，余量仅 14 根——一只票停牌几天 ret_120 就算不出来，
+        # 动量因子被静默归 0（中性）。260 自然日≈175 根，留足余量。
+        self.kline_lookback_days: int = _env("KLINE_LOOKBACK_DAYS", 260)
 
         # ---- 静态基本面库（东财通日全市场落盘 / 东财挂日回填慢变因子）----
         # 行业/ROE/毛利率/净利/上市日 是季度级慢变数据，不必每日重抓。东财通时
@@ -165,9 +203,21 @@ class Config:
         #           基本面好且价格贴近成本线(主力浮盈小/浮亏) → 抛压小、机会大(加分)。
         self.chip_pen_dev: float = _env("CHIP_PEN_DEV", 0.20)      # 价/成本线 超过此值开始追高惩罚
         self.chip_pen_profit: float = _env("CHIP_PEN_PROFIT", 0.85)  # 获利盘 超过此比例开始接盘惩罚
+        # 惩罚的斜率与上限（2026-12 修）：此前惩罚公式硬编码在旧 4.0 量纲
+        # （(dev-0.2)*2.0，上限 2.0），而加分已 ÷4 到 0.15——惩罚是加分的 8~13 倍，
+        # 相当于"追高即一票否决"（score sd 0.47 时 -2.0 = -4.3σ）。现按 score sd≈1.1
+        # 的暴露标定：单边惩罚上限 0.5 / 0.25，总计 ≤0.75（≈0.7σ），比加分（0.25）
+        # 重一点以体现抛压风险，但不再主宰排名。
+        self.chip_pen_slope: float = _env("CHIP_PEN_SLOPE", 0.5)
+        self.chip_pen_cap: float = _env("CHIP_PEN_CAP", 0.5)
+        self.chip_pen_profit_slope: float = _env("CHIP_PEN_PROFIT_SLOPE", 1.0)
+        self.chip_pen_profit_cap: float = _env("CHIP_PEN_PROFIT_CAP", 0.25)
         self.chip_bonus_dev: float = _env("CHIP_BONUS_DEV", 0.10)  # 价格贴近成本线 ±此范围内算"主力浮盈小"
         self.chip_bonus: float = _env("CHIP_BONUS", 0.15)           # 贴成本+基本面好 → 加分（÷4 重标度）
         self.chip_bonus_dip: float = _env("CHIP_BONUS_DIP", 0.1)   # 主力明显浮亏+基本面好 → 加分(超跌机会)
+        # 筹码"贴成本/追高"打标阈值：0.2 = 单次加分上限量级（贴成本 0.15+集中 0.1>0.2 才打标）。
+        # 2026-12 前徽章与 deepbt 用的是 0.4（旧 4.0 量纲），÷4 后永不成立 → 改成配置项。
+        self.chip_tag_bonus: float = _env("CHIP_TAG_BONUS", 0.2)
         # 筹码集中度（三角分布法）：90%筹码价带收窄程度。
         # 高度集中(conc90<阈值) + 基本面好 → 主力锁仓、抛压小，给加分。
         self.chip_conc_tight = _env("CHIP_CONC_TIGHT", 0.15)    # 90%筹码集中度低于此值视为"筹码集中"
@@ -236,10 +286,31 @@ class Config:
         self.vol_ratio_bonus_hi: float = _env("VOL_RATIO_BONUS_HI", 2.5)
         self.vol_ratio_bonus: float = _env("VOL_RATIO_BONUS", 0.05)  # 缩放后的小额确认加分
 
-        # ---- 流动性因子数据（低换手溢价）----
+        # ---- 流动性因子数据（仅诊断用，已退出打分）----
         # 20 日换手率均值：东财 K 线 f61 有换手，pull 并行抓取算均值；缺失/降级路径
         # 回退当日换手（新浪快照 turnover），再缺归 0（中性）。
         self.liquidity_window: int = _env("LIQUIDITY_WINDOW", 20)
+
+        # ---- 流动性硬约束（2026-12：换手率从"低换手 alpha"降为可交易性门槛）----
+        # 逻辑：换手率高低不是收益方向信号，只决定"能不能上车/下车"——
+        #   太低 = 僵尸股（买不满、卖不掉，回测收益拿不到）；
+        #   太高 = 游资投机/拥挤（次日反转、滑点大、容易被闷杀）。
+        # 两端都只做区间约束，不进打分。单位 %（turnover20 本身是百分数）；0 = 关闭该侧。
+        self.min_turnover20: float = _env("MIN_TURNOVER20", 0.5)    # 20日均换手下限(%)
+        self.max_turnover20: float = _env("MAX_TURNOVER20", 15.0)   # 20日均换手上限(%)
+        # 暴涨暴跌剔除（对齐 InStock「低ATR成长」口径）：20 日日均|日收益| ≥ vol_cap(%)
+        # 说明该票日内/隔日巨震，属题材炒作而非"低波防御"，打分体系给不出稳定排序。
+        # absr20 由 fetch_pool_kline_stats 从收盘序列算出；缺列（降级路径）时跳过此项。
+        self.exclude_volatile: bool = _env("EXCLUDE_VOLATILE", True)
+        self.vol_cap: float = _env("VOL_CAP", 10.0)                 # 日均绝对涨跌幅上限(%)
+        self.vol_cap_window: int = _env("VOL_CAP_WINDOW", 20)
+
+        # ---- 热度信号（关注度抬升；替代旧的"低换手 = 好"方向性打分）----
+        # 5日均换手 / 20日均换手 ≥ heat_ratio 且当日量比 ≥ heat_vol_ratio → 资金关注度
+        # 正在抬升（与 InStock「放量上涨」同源）。只给小额加分，不构成主要排序依据。
+        self.heat_ratio: float = _env("HEAT_RATIO", 1.3)
+        self.heat_vol_ratio: float = _env("HEAT_VOL_RATIO", 1.5)
+        self.heat_bonus: float = _env("HEAT_BONUS", 0.10)           # σ 单位小额加分
 
         # ---- ROE 口径保护（P1-2）----
         # 东财 clist f37 是"净资产收益率(加权)"，亏损/未盈利公司可能出现 +115% 这类
@@ -263,6 +334,11 @@ class Config:
         self.bt_cost_per_side: float = _env("BT_COST_PER_SIDE", 0.0015)
         # IC/IR 滚动加权：需要 ≥60 日历史才有统计意义，默认关；单因子 IC 分解表先输出。
         self.icir_weighted: bool = _env("ICIR_WEIGHTED", False)
+        # 成本敏感性测试的档位（单边，元/元）：报告主周期超额在各档成本下的表现。
+        self.bt_cost_levels: tuple = (0.0, 0.001, 0.0015, 0.0025, 0.004)
+        # 策略健康度闸门：历史天数不足只提示；主周期 IC<0 且多头占优不足 → 红条警告。
+        self.health_min_days: int = _env("HEALTH_MIN_DAYS", 20)
+        self.health_hit_warn: float = _env("HEALTH_HIT_WARN", 0.45)
 
         # ---- 回测 / 历史 ----
         self.history_dir: str = os.path.join(".", "data", "history")
@@ -289,6 +365,33 @@ class Config:
         if self.incl_bj:
             base.append("m:0+t:81+s:2048")
         return ",".join(base)
+
+
+def weights_label(meta: dict) -> str:
+    """权重展示串（2026-12 语义：目标方差占比，跳过权重为 0 的因子）。
+    md/html/飞书/AI 共用，避免各写一套。换手率已退出打分（w_liquidity=0 不展示）。"""
+    def pct(k):
+        v = meta.get(k)
+        return f"{float(v) * 100:.0f}%" if isinstance(v, (int, float)) else "—"
+    if meta.get("merge_lowrisk", False):
+        lr = meta.get("w_lowrisk")
+        lr_s = (f"{float(lr) * 100:.0f}%" if isinstance(lr, (int, float))
+                else f"{pct('w_lowvol')}+{pct('w_liquidity')}")
+        parts = [f"价值{pct('w_value')}", f"质量{pct('w_quality')}",
+                 f"动量{pct('w_momentum')}", f"低波+低换手{lr_s}"]
+    else:
+        names = [("w_value", "价值"), ("w_quality", "质量"),
+                 ("w_momentum", "动量"), ("w_lowvol", "低波"),
+                 ("w_liquidity", "低换手")]
+        parts = [f"{n}{pct(k)}" for k, n in names
+                 if isinstance(meta.get(k), (int, float)) and float(meta[k]) > 0]
+    return "·".join(parts)
+
+
+def health_label(bt: dict) -> tuple[str, str]:
+    """回测健康度 → (级别, 说明)。级别: ok/review/warn/fail/unknown。"""
+    h = (bt or {}).get("health") or {}
+    return str(h.get("status", "unknown")), str(h.get("reason", ""))
 
 
 config = Config()

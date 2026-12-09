@@ -27,10 +27,13 @@ from . import dailydb
 from . import pull
 from .deep import deep_check
 from .deep_bs import deep_check_from_baostock
-from .factors import add_momentum_columns, annualized_vol, compute_factors
+from .factors import (add_momentum_columns, annualized_vol, compute_factors,
+                      factor_targets, variance_attribution, weight_fingerprint)
 from .feishu import push_latest
-from .fetch import fetch_kline, fetch_kline_close, fetch_market_snapshot, fetch_pool_closes
-from .history import list_available_days, load_deep_history, load_history, save_deep_snapshot, save_snapshot
+from .fetch import (fetch_kline, fetch_kline_close, fetch_market_snapshot,
+                    fetch_pool_kline_stats)
+from . import history
+from .history import list_available_days, load_deep_history, load_history
 from .report import write_reports
 from .staticdb import load_static, merge_static, save_static
 from .universe import clean_universe, industry_stats, listing_days
@@ -112,19 +115,32 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
               "(实时价或成交额字段为空)，或数据接口异常。请开盘后再跑。", file=sys.stderr)
         sys.exit(2)
 
-    print("[2.5/6] 抓历史收盘价算 60 日真实波动率（低波动因子，可熔断）...")
-    beg = (dt.date.today() - dt.timedelta(days=200)).strftime("%Y%m%d")
+    print("[2.5/6] 抓历史 K 线（波动率/动量/换手数据源，可熔断）...")
+    beg = (dt.date.today() - dt.timedelta(days=cfg.kline_lookback_days)).strftime("%Y%m%d")
     end = dt.date.today().strftime("%Y%m%d")
-    closes = fetch_pool_closes(uni["code"].astype(str).tolist(), beg, end,
-                               cfg.vol_concurrency, cfg.vol_kline_deadline)
+    # 一次抓取同时拿收盘价（波动率/12-1 动量）与 20 日换手均值（流动性因子）——
+    # 旧实现两次抓 K 线请求数翻倍、两套 deadline 各自熔断，还易出现"波动率全覆盖
+    # 但换手只一半"。K 线部分覆盖时缺失因子自动归 0（中性），可正常出榜。
+    stats = fetch_pool_kline_stats(uni["code"].astype(str).tolist(), beg, end,
+                                   cfg.vol_concurrency, cfg.vol_kline_deadline,
+                                   window=cfg.liquidity_window)
+    closes = {c: v["close"] for c, v in stats.items()}
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
 
     # P1 动量结构：用已抓 K 线补算中期动量列（与 pull 主链路共用 add_momentum_columns，
     # 保证主/降级口径一致）。A股 ≤1 个月强反转、3-12 月动量有效，单期 60 日动量夹在
     # 中间有效性偏弱。补 ret_120(中长期窗口)与 ret_20(近月)两列，_raw_momentum 取
-    # "ret_120 − w·ret_20"剔除近月反转。缺失 code 的列置 NaN → 因子回退 ret_60。
+    # "ret_120 − w·ret_20"剔除近月反转，某只算不出 ret_120 时逐只回退 ret_60。
     uni = add_momentum_columns(uni, closes, cfg)
+    uni["turnover20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("turnover20"))
+    uni["turnover5"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("turnover5"))
+    uni["absr20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("absr20"))
+    cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
+    print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
 
     # 新浪源若已回填静态库(行业/ROE/毛利/净利/上市日)，quality 与 industry_bonus 已生效，
     # 走和东财一样的单遍打分，不再两段式(那段只为补缺失基本面)。仅当新浪源且静态库也为空
@@ -231,6 +247,15 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
                 print(fc.round(2).to_string(), file=sys.stderr)
         except Exception as e:
             print(f"      !! 因子相关性诊断失败（{type(e).__name__}: {e}）", file=sys.stderr)
+        # 实测方差归因：校验"权重=目标方差占比"是否真落地（相关性≠0 时与 target 有偏差）
+        try:
+            va = variance_attribution(first_pass, cfg)
+            if va:
+                tgt = {k: f"{v*100:.0f}%" for k, v in factor_targets(cfg).items()}
+                print(f"  目标方差占比 {tgt}", file=sys.stderr)
+                print(f"  实测方差占比 { {k: f'{v*100:.0f}%' for k, v in va.items()} }", file=sys.stderr)
+        except Exception as e:
+            print(f"      !! 方差归因失败（{type(e).__name__}: {e}）", file=sys.stderr)
 
     cand = scored.sort_values("rank").head(max(cfg.top_n, cfg.deep_top))
     top = cand.head(cfg.top_n)
@@ -239,12 +264,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         _print_top(top)
         return top
 
-    print("[4/6] 归档当日快照（用于自我检验回测）...")
-    # 归档"第一阶段"全市场因子表（非 baostock 二次精筛的 100 只小表），
-    # 保证回测分组口径稳定：每天都是全市场同一套一阶段因子
-    save_snapshot(first_pass, cfg, day)
-
-    print(f"[4.5/6] 深度校验 Top {cfg.deep_top}（基本面/技术面/雷区/大基金）...")
+    print(f"[4/6] 深度校验 Top {cfg.deep_top}（基本面/技术面/雷区/大基金）...")
     deep = deep_with_retry(cand.head(cfg.deep_top), cfg)
     if deep.empty:
         # 东财深检失败（机房 IP 屏蔽）→ 用 baostock 补简化深检（技术面/筹码/形态，基本面受限）
@@ -257,22 +277,27 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     # score_adj = 纯因子分 + 行业政策加成(f_industry) + 基金/筹码/形态深检加成。
     top, deep_disp = apply_deep_adj(cand, deep, cfg)
 
-    # 深检信号单独存档（带 score/score_adj/rank）：供日后对“深检规则(筹码/形态/买点)
-    # 历史命中率”与“精调分排序是否真优于纯因子分”回测（deepbt）。
-    # 注意必须在 apply_deep_adj 之后存 deep_disp——deep_check 原始表没有 score_adj 列。
-    if not deep_disp.empty:
-        save_deep_snapshot(deep_disp, cfg, day)
-
-    print("[5/6] 回测 + 生成报告...")
+    # 归档（三类产物）：全市场一阶段因子表（回测口径，第一遍全市场因子表而非二次精筛
+    # 小表）+ 深检信号（带 score/score_adj/rank，deepbt 用）+ 全市场收盘价面板
+    # （**清洗前** raw snap，回测前向收益从面板取、修幸存者偏差）。
+    # wfp=权重指纹：权重变更后回测样本可按指纹分段，不同体系的 score 不混算。
+    wfp = weight_fingerprint(cfg)
+    hp = history.save_all(cfg, day, first_pass, deep_disp, snap, wfp)
+    print(f"[5/6] 回测 + 归档（{len(hp)} 个历史文件，wfp={wfp}）...")
     bt = run_backtest(cfg)
     meta = {
         "source": source,                 # 当日数据源：eastmoney=字段齐全 / sina=baostock 二次筛选补齐
         "universe": industry_stats(uni),
         "w_value": cfg.w_value, "w_quality": cfg.w_quality,
         "w_momentum": cfg.w_momentum, "w_lowvol": cfg.w_lowvol,
+        "w_liquidity": cfg.w_liquidity,
+        "w_lowrisk": (cfg.w_lowvol + cfg.w_liquidity) if cfg.merge_lowrisk else None,
+        "merge_lowrisk": cfg.merge_lowrisk,
         "size_neutral": cfg.size_neutral, "topn": cfg.top_n,
+        "industry_cap": cfg.industry_cap_ratio,
         "vol_days": cfg.vol_days, "fund_bonus_new": cfg.fund_bonus_new,
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
+        "wfp": wfp,
         # 数据降级提示：东财接口故障时 source=sina 且关键字段缺失，分数不具可比性
         "degraded": source != "eastmoney",
     }
@@ -287,24 +312,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     print("      报告已写入：")
     for k, p in paths.items():
         print(f"        {k:5s}  {p}")
-    if bt.get("ok"):
-        hz = bt.get("horizons", {})
-        print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日 · "
-              f"已扣成本 {bt.get('cost_per_side', 0):.2%}/边）：")
-        for n in sorted(hz, key=int):
-            p = hz[n]
-            net = p.get("spread_net_mean")
-            net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
-            print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%}{net_s} | RankIC {p['ic_mean']:+.3f} "
-                  f"| ICIR {p['icir']:+.2f} | 多头占优 {p['hit_rate']:.0%} | 样本 {p['valid_days']}天")
-        # 单因子 IC 分解（2026-12）：识别帮倒忙的因子
-        pf = bt.get("per_factor_ic") or {}
-        if pf:
-            print("单因子 RankIC（主周期）：")
-            for f, m in pf.items():
-                if str(bt["main_horizon"]) in m:
-                    d = m[str(bt["main_horizon"])]
-                    print(f"  {f:12s} IC {d['ic_mean']:+.3f} | ICIR {d['icir']:+.2f} | {d['days']}天")
+    _print_backtest(bt, cfg)
     _print_top(top)
     return top
 
@@ -342,23 +350,7 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
     print("      报告已写入：")
     for k, p in paths.items():
         print(f"        {k:5s}  {p}")
-    if bt.get("ok"):
-        hz = bt.get("horizons", {})
-        print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日 · "
-              f"已扣成本 {bt.get('cost_per_side', 0):.2%}/边）：")
-        for n in sorted(hz, key=int):
-            p = hz[n]
-            net = p.get("spread_net_mean")
-            net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
-            print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%}{net_s} | RankIC {p['ic_mean']:+.3f} "
-                  f"| ICIR {p['icir']:+.2f} | 多头占优 {p['hit_rate']:.0%} | 样本 {p['valid_days']}天")
-        pf = bt.get("per_factor_ic") or {}
-        if pf:
-            print("单因子 RankIC（主周期）：")
-            for f, m in pf.items():
-                if str(bt["main_horizon"]) in m:
-                    d = m[str(bt["main_horizon"])]
-                    print(f"  {f:12s} IC {d['ic_mean']:+.3f} | ICIR {d['icir']:+.2f} | {d['days']}天")
+    _print_backtest(bt, cfg)
     _print_top(top)
     return top
 
@@ -416,16 +408,24 @@ def _deep_backtest(cfg: Config) -> None:
             return pd.to_numeric(deep[name], errors="coerce")
         return pd.Series(default, index=deep.index)
 
+    def _col_str(name, default=""):
+        if name in deep.columns:
+            return deep[name].fillna(default).astype(str)
+        return pd.Series(default, index=deep.index)
+
     py, pp = _col_bool("pattern_yearly"), _col_bool("pattern_platform")
     ca, c90 = _col_num("chip_adj"), _col_num("conc90", np.nan)
+    ct = _col_str("chip_tag")
 
     _line("全量深检基线", deep[fwd].notna())
     _line("  形态命中(回踩/平台)", py | pp)
     _line("  回踩年线", py)
     _line("  平台突破", pp)
     _line("  筹码集中(conc90<0.15)", (c90 < 0.15).fillna(False))
-    _line("  贴成本(主力浮盈小)", ca >= 0.4)
-    _line("  追高风险(chip_adj<=-0.4)", ca <= -0.4)
+    # 贴成本/追高用 chip_tag 打标分组（2026-12 修：旧实现用 chip_adj>=0.4 判定，
+    # 而 ÷4 重标度后加分上限 0.25，"贴成本"组永远 n=0，是死代码）
+    _line("  贴成本(筹码加分)", ct == "贴成本")
+    _line("  追高风险(筹码)", ct == "追高")
     rcv = _col_num("roe_cv", np.nan)
     _line(f"  ROE稳定(roe_cv<{cfg.roe_cv_max})", (rcv < cfg.roe_cv_max).fillna(False))
 
@@ -444,6 +444,36 @@ def _deep_backtest(cfg: Config) -> None:
         else:
             print(f"\n精调分排序检验样本不足（n={len(sub)}<30），继续积累 deep_*.csv 后生效。")
     print("\n提示：样本量小(n<20)时胜率不稳定；持续 run 会逐步积累有效统计。")
+
+
+def _print_backtest(bt: dict, cfg: Config) -> None:
+    """打印回测摘要（含策略健康度闸门 + 实测方差归因）。"""
+    if not bt.get("ok"):
+        return
+    hz = bt.get("horizons", {})
+    print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日 · "
+          f"成本 {bt.get('cost_per_side', 0):.2%}/边 · 权重指纹 {bt.get('wfp')}）：")
+    for n in sorted(hz, key=int):
+        p = hz[n]
+        net = p.get("spread_net_mean")
+        net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
+        print(f"  {n:>2}日 多头超额 {p.get('excess_mean', float('nan')):+.2%} "
+              f"(vs 全市场等权) | 分组差 {p['spread_mean']:+.2%}{net_s} "
+              f"| RankIC {p['ic_mean']:+.3f} | ICIR(非重叠) {p.get('icir_nonoverlap', float('nan')):+.2f} "
+              f"(t={p.get('t_stat', float('nan')):+.2f}) | 多头占优 {p['hit_rate']:.0%} "
+              f"| 换手 {p.get('turnover', float('nan')):.0%} | 样本 {p['valid_days']}天")
+    # 单因子 IC 分解：识别帮倒忙的因子
+    pf = bt.get("per_factor_ic") or {}
+    if pf:
+        print("单因子 RankIC（主周期，ICIR 非重叠采样）：")
+        for f, m in pf.items():
+            if str(bt["main_horizon"]) in m:
+                d = m[str(bt["main_horizon"])]
+                print(f"  {f:12s} IC {d['ic_mean']:+.3f} | ICIR {d['icir']:+.2f} "
+                      f"| n={d.get('n_nonoverlap', d['days'])}")
+    # 策略健康度闸门：方向存疑时红字警告
+    h = bt.get("health") or {}
+    print(f"健康度：{h.get('status', '?')} —— {h.get('reason', '')}")
 
 
 def _print_top(top: pd.DataFrame) -> None:
@@ -528,12 +558,7 @@ def main() -> None:
     elif args.cmd == "backtest":
         bt = run_backtest(cfg)
         if bt.get("ok"):
-            hz = bt.get("horizons", {})
-            print(f"自我检验（{bt['days']} 交易日 · 主周期 {bt['main_horizon']}日）：")
-            for n in sorted(hz, key=int):
-                p = hz[n]
-                print(f"  {n:>2}日 分组差 {p['spread_mean']:+.2%} | RankIC {p['ic_mean']:+.3f} "
-                      f"| ICIR {p['icir']:+.2f} | 多头占优 {p['hit_rate']:.0%} | 样本 {p['valid_days']}天")
+            _print_backtest(bt, cfg)
         else:
             print(f"历史不足（{bt.get('days',0)} 天），继续每日运行即可积累。")
     elif args.cmd == "deepbt":

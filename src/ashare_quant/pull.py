@@ -21,9 +21,10 @@ import pandas as pd
 from . import dailydb
 from .backtest import run_backtest
 from .config import Config
-from .factors import annualized_vol, add_momentum_columns, compute_factors
-from .fetch import fetch_pool_closes, fetch_pool_turnovers, fetch_snapshot
-from .history import save_deep_snapshot, save_snapshot
+from .factors import (add_momentum_columns, annualized_vol, compute_factors,
+                      weight_fingerprint)
+from .fetch import fetch_pool_kline_stats, fetch_snapshot
+from . import history
 from .staticdb import save_static
 from .universe import clean_universe, industry_stats
 from . import core
@@ -131,26 +132,30 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         print("[pull] !! 清洗后 0 只，标记 failed（分析侧降级）。", file=sys.stderr)
         _mark_failed_unless_success(cfg, day)
         return 2
-    beg = (dt.date.today() - dt.timedelta(days=200)).strftime("%Y%m%d")
+    beg = (dt.date.today() - dt.timedelta(days=cfg.kline_lookback_days)).strftime("%Y%m%d")
     end = dt.date.today().strftime("%Y%m%d")
-    closes = fetch_pool_closes(uni["code"].astype(str).tolist(), beg, end,
-                               cfg.vol_concurrency, cfg.vol_kline_deadline)
+    # 一次抓 K 线同时拿收盘价(波动率/动量)与 20 日换手均值(流动性因子)——旧实现两次抓取
+    # 让全市场请求数翻倍、两套 deadline 各自熔断，还会出现"波动率全覆盖但换手只一半"。
+    stats = fetch_pool_kline_stats(uni["code"].astype(str).tolist(), beg, end,
+                                   cfg.vol_concurrency, cfg.vol_kline_deadline,
+                                   window=cfg.liquidity_window)
+    closes = {c: v["close"] for c, v in stats.items()}
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
 
-    # P1 动量结构（2026-12 接入主链路，此前只在 cli 降级路径生效）：用已抓 K 线
-    # 收盘补 ret_120/ret_20，动量 = ret_120 − w·ret_20（12-1 式剔近月反转）。
-    # 与 cli.add_momentum_columns 共用同一实现，保证主/降级口径一致。
+    # P1 动量结构：用已抓 K 线补 ret_120/ret_20，动量 = ret_120 − w·ret_20（12-1 式）。
+    # 与 cli 共用同一实现，保证主/降级口径一致。
     uni = add_momentum_columns(uni, closes, cfg)
 
-    # 流动性因子数据：20 日换手率均值（东财 K 线 f61）。与波动率同为全市场
-    # 并行抓取 + deadline 熔断；部分覆盖时缺失 code 走当日换手代理/归 0。
-    turnovers = fetch_pool_turnovers(uni["code"].astype(str).tolist(), beg, end,
-                                     cfg.vol_concurrency, cfg.vol_kline_deadline,
-                                     window=cfg.liquidity_window)
-    uni["turnover20"] = uni["code"].astype(str).map(
-        lambda c: turnovers.get(str(c).zfill(6)))
-    print(f"      换手率20日均值覆盖 {len(turnovers)}/{len(uni)} 只")
+    # 流动性因子：20 日换手均值（同上一次抓取的 K 线），缺失回退当日换手。
+    uni["turnover20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("turnover20"))
+    uni["turnover5"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("turnover5"))
+    uni["absr20"] = uni["code"].astype(str).str.zfill(6).map(
+        lambda c: stats.get(c, {}).get("absr20"))
+    cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
+    print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
 
     # 5) 打分（全市场一阶段因子表，归档回测口径）
     first_pass = compute_factors(uni, cfg, vol_map)
@@ -169,13 +174,12 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     print(f"      深检完成（{len(deep)} 只）")
     top, deep_disp = core.apply_deep_adj(cand, deep, cfg)
 
-    # 7) 归档当日全市场一阶段因子表（NAS 本地 history 积累，供回测）
-    save_snapshot(first_pass, cfg, day)
-    # 深检信号存档（NAS 本地 history 持久）：deepbt 回测深检规则历史命中率。
-    # 必须存 deep_disp（带 score/score_adj/rank）——deep_check 原始表没有精调分列。
-    # Actions 侧不存（临时机 history 每次重建，存了也白存）。
-    if not deep_disp.empty:
-        save_deep_snapshot(deep_disp, cfg, day)
+    # 7) 归档（NAS 本地 history 持久）：全市场一阶段因子表 + 深检信号 + 全市场收盘价面板
+    # 面板必须用**清洗前**的 raw snap（含 ST/次新/低成交额股），前向收益从面板取才没有
+    # 幸存者偏差。wfp=权重指纹，权重变更后回测样本可按指纹分段。
+    wfp = weight_fingerprint(cfg)
+    hp = history.save_all(cfg, day, first_pass, deep_disp, snap, wfp)
+    print(f"      历史归档：{len(hp)} 个文件（快照/深检/价格面板，wfp={wfp}）")
 
     # 8) 回测（在 NAS 侧用本地积累的 history 计算）
     bt = run_backtest(cfg)
@@ -186,9 +190,14 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         "universe": industry_stats(uni),
         "w_value": cfg.w_value, "w_quality": cfg.w_quality,
         "w_momentum": cfg.w_momentum, "w_lowvol": cfg.w_lowvol,
+        "w_liquidity": cfg.w_liquidity,
+        "w_lowrisk": (cfg.w_lowvol + cfg.w_liquidity) if cfg.merge_lowrisk else None,
+        "merge_lowrisk": cfg.merge_lowrisk,
         "size_neutral": cfg.size_neutral, "topn": cfg.top_n,
+        "industry_cap": cfg.industry_cap_ratio,
         "vol_days": cfg.vol_days, "fund_bonus_new": cfg.fund_bonus_new,
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
+        "wfp": wfp,
         "degraded": False,
     }
 
