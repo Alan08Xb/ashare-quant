@@ -51,6 +51,18 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         print(f"[run] 当日数据仓库已更新（data/dailydb/{day}/），100% 从静态库拉取…")
         return _run_from_db(day, cfg, print_top_only)
 
+    # 复用当日已成功的旧快照（2026-12-10 修）：manifest success 但超出新鲜窗口
+    # （NAS 10:00 落库，下午/傍晚 dispatch 必然超 1h）时，旧逻辑会在云端重拉东财——
+    # 机房 IP 被东财 502/连接重置，白跑 70 分钟再降级到新浪+baostock（K 线覆盖 9%，
+    # 动量/低波因子实质熄火）。当日已落库的东财快照即使旧几小时，也远好于降级结果。
+    m_day = dailydb.load_manifest(cfg, day)
+    if m_day and m_day.get("status") == "success" \
+            and str(m_day.get("source", "")).startswith("eastmoney"):
+        print(f"[run] 当日库更新于 {m_day.get('updated_at')}（非新鲜窗口），"
+              f"直接复用当日东财快照，不在云端重拉（东财对机房 IP 不友好）…",
+              file=sys.stderr)
+        return _run_from_db(day, cfg, print_top_only)
+
     # 保险重拉（2026-12）：收到 dispatch 但当日东财数据没落库（NAS 拉取失败/监控补触发），
     # 在 Actions 上再拉一次东财。NAS 失败不一定等于东财挂了——可能只是 NAS 侧网络/临时
     # 风暴，Actions 另一条链路常能成功。成功 → 100% 东财数据（最理想，按现流程从库渲染）；
@@ -358,6 +370,12 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
     m = dailydb.load_manifest(cfg, day)
     if m.get("updated_at"):
         meta["data_time"] = m["updated_at"]
+    # 非新鲜窗口内复用：报告红条明示快照落库时刻，避免把上午 10:00 的价当盘中最新价
+    try:
+        if not dailydb.is_fresh(cfg, day):
+            meta["stale_db"] = True
+    except Exception:
+        pass
     # 模型版本守卫：库权重指纹 ≠ 当前代码 = NAS 跑的是旧版，榜单与新模型不可比。
     # 2026-12-09 事故根因：NAS 停在 12-07 旧代码（meta 权重 1.0/1.5/1.0/0.5），
     # 主链路"从库渲染"整榜都是旧模型产物。这里至少大声警告，不再静默。

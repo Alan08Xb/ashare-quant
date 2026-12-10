@@ -165,6 +165,31 @@ def test_new_factors_zero_weight_do_not_change_score():
     assert out["f_margin"].std() > 0.5 and out["f_holder"].std() > 0.5
 
 
+def test_stale_success_db_is_reused_not_repulled(monkeypatch):
+    """manifest success 但超出新鲜窗口：复用当日库，不得在云端重拉东财（2026-12-10 事故）。"""
+    from ashare_quant import cli, dailydb, pull
+
+    called = {}
+
+    def _fake_pull(*a, **k):
+        called["pull"] = True
+        return 2
+
+    def _fake_db(day, cfg, print_top_only):
+        called["db"] = day
+        return pd.DataFrame()
+
+    monkeypatch.setattr(dailydb, "is_fresh", lambda *a, **k: False)
+    monkeypatch.setattr(dailydb, "load_manifest",
+                        lambda *a, **k: {"status": "success", "source": "eastmoney",
+                                         "updated_at": "2026-12-10T10:06:45+08:00"})
+    monkeypatch.setattr(pull, "pull", _fake_pull)
+    monkeypatch.setattr(cli, "_run_from_db", _fake_db)
+    cli._run(print_top_only=False)
+    assert called.get("db"), "旧快照未被复用"
+    assert "pull" not in called, "不应在云端重拉东财"
+
+
 def test_hkcc_bonus_from_top_holders(monkeypatch):
     """十大股东里的「香港中央结算」持股环比 → hkcc_change/hkcc_bonus。"""
     cfg = _cfg()

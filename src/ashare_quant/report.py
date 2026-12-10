@@ -111,8 +111,11 @@ def _attr_line(meta: dict) -> str:
 
 
 def _data_quality_warn(meta: dict) -> str:
-    """数据完整度提示：K线覆盖不足 / 标定偏离（报告红条用）。"""
+    """数据完整度提示：K线覆盖不足 / 标定偏离 / 复用稍早快照（报告红条用）。"""
     msgs = []
+    if meta.get("stale_db"):
+        msgs.append(f"复用当日 {str(meta.get('data_time') or '')[:16].replace('T', ' ')} 落库的东财快照"
+                    f"（云端重拉受限），价格与换手非最新盘中值")
     cov = meta.get("kline_coverage")
     if isinstance(cov, (int, float)) and cov < 0.9:
         msgs.append(f"K 线覆盖 {float(cov) * 100:.0f}%（<90%）：turnover20/ret_120 缺失部分按中性处理，"

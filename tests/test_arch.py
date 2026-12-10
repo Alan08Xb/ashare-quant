@@ -250,6 +250,7 @@ def test_run_repulls_eastmoney_when_not_fresh(monkeypatch):
     from ashare_quant import cli
     calls = {}
     monkeypatch.setattr("ashare_quant.cli.dailydb.is_fresh", lambda cfg, day: False)
+    monkeypatch.setattr("ashare_quant.cli.dailydb.load_manifest", lambda cfg, day: None)
     monkeypatch.setattr("ashare_quant.cli.pull.pull",
                         lambda cfg, **kw: calls.update(kw) or 0)
     fake_top = pd.DataFrame({"code": ["600519"], "rank": [1]})
@@ -265,6 +266,7 @@ def test_run_repull_failure_falls_to_degraded(monkeypatch):
     from ashare_quant import cli
     calls = {"pull": 0, "db": 0}
     monkeypatch.setattr("ashare_quant.cli.dailydb.is_fresh", lambda cfg, day: False)
+    monkeypatch.setattr("ashare_quant.cli.dailydb.load_manifest", lambda cfg, day: None)
     monkeypatch.setattr("ashare_quant.cli.pull.pull",
                         lambda cfg, **kw: calls.update(pull=calls["pull"] + 1) or 2)
     monkeypatch.setattr("ashare_quant.cli._run_from_db",
@@ -284,6 +286,7 @@ def test_run_skips_repull_for_top_command(monkeypatch):
     from ashare_quant import cli
     calls = {"pull": 0}
     monkeypatch.setattr("ashare_quant.cli.dailydb.is_fresh", lambda cfg, day: False)
+    monkeypatch.setattr("ashare_quant.cli.dailydb.load_manifest", lambda cfg, day: None)
     monkeypatch.setattr("ashare_quant.cli.pull.pull",
                         lambda cfg, **kw: calls.update(pull=calls["pull"] + 1) or 0)
     monkeypatch.setattr("ashare_quant.cli.fetch_market_snapshot",
