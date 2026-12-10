@@ -1,6 +1,6 @@
 {
   "source": "eastmoney",
-  "universe": "5567 → 2687 只 | 行业数 126 | 市值中位数 72 亿",
+  "universe": "5567 → 3027 只 | 行业数 126 | 市值中位数 61 亿",
   "w_value": 0.3,
   "w_quality": 0.4,
   "w_momentum": 0.15,
@@ -15,6 +15,5 @@
   "fund_bonus_new": 0.125,
   "exclude_industry": "地产,房地产",
   "wfp": "4cc315ca",
-  "degraded": false,
-  "repaired": true
+  "degraded": false
 }
