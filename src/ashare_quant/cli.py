@@ -390,6 +390,32 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
                   "榜单分数与新模型不可比，请升级 NAS 部署", file=sys.stderr)
     except Exception:
         pass
+    # 旧版 NAS 库 meta 缺新字段（12-10 前产物无 report_period/var_attr/kline_coverage）：
+    # 用当日快照 + 静态库离线补齐，让报告头/方差归因/覆盖红条在复用旧库时同样生效。
+    # 纯本地计算（秒级），不碰网络。
+    if not meta.get("var_attr") or not meta.get("report_period"):
+        try:
+            from . import flows
+            snap = dailydb.load_snapshot(cfg, day)
+            if snap is not None and not snap.empty:
+                s2 = merge_aux(snap, flows.load_aux_cached(cfg))
+                if "turnover20" in s2.columns:
+                    meta["kline_coverage"] = round(
+                        float(s2["turnover20"].notna().mean()), 3)
+                try:
+                    meta.update(attribution_block(s2, cfg))
+                except Exception:
+                    pass
+                rd = pd.to_datetime(s2.get("report_date"), errors="coerce").dropna()
+                if len(rd):
+                    latest = rd.max()
+                    meta["report_period"] = f"{latest.year}Q{(latest.month - 1) // 3 + 1}"
+                    meta["report_date"] = latest.strftime("%Y-%m-%d")
+                nd = pd.to_datetime(s2.get("notice_date"), errors="coerce").dropna()
+                if len(nd):
+                    meta["notice_date_max"] = nd.max().strftime("%Y-%m-%d")
+        except Exception:
+            pass
     if top.empty:
         print("!! 数据仓库 manifest=success 但 top 为空（落盘不完整），无法出报告。",
               file=sys.stderr)
