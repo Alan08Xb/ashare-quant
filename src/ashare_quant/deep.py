@@ -18,7 +18,8 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .fetch import fetch_balance, fetch_kline, fetch_kline_close, fetch_main_finance, fetch_top_holders
+from .fetch import (fetch_balance, fetch_income, fetch_kline, fetch_kline_close,
+                    fetch_main_finance, fetch_top_holders)
 
 
 # ---------------- 技术面 ----------------
@@ -361,6 +362,36 @@ def fundamental(code: str, cfg: Config) -> dict:
             "cash_asset_ratio": float(b["MONETARYFUNDS"] / ta) if (pd.notna(b.get("MONETARYFUNDS")) and ta and ta > 0) else np.nan,
             "cd_double": bool(cd_double),
         })
+
+    # ---- 利润质量口径（扣非 / 投资收益）：识别"利润不是主营来的" ----
+    # 归母同比会被低基数与一次性损益放大；扣非同比 + 投资收益占比才是判断"真成长 vs 账面增长"的依据。
+    # 失败只留空（资料缺失时判断层显示 —，绝不阻塞深检）。
+    try:
+        inc = fetch_income(code)
+        if not inc.empty:
+            inc["_dt"] = pd.to_datetime(inc["REPORT_DATE"], errors="coerce")
+            inc = inc.dropna(subset=["_dt"]).sort_values("_dt")
+            i0 = inc.iloc[-1]
+            pnp = i0.get("PARENT_NETPROFIT")
+            dnp = i0.get("DEDUCT_PARENT_NETPROFIT")
+            inv = i0.get("INVEST_INCOME")
+            fv = i0.get("FAIRVALUE_CHANGE_INCOME")
+            pnp_f = float(pnp) if pd.notna(pnp) else np.nan
+            if pd.notna(dnp):
+                r["deduct_np"] = float(dnp)
+                r["deduct_yoy"] = (float(i0["DEDUCT_PARENT_NETPROFIT_YOY"])
+                                   if pd.notna(i0.get("DEDUCT_PARENT_NETPROFIT_YOY")) else np.nan)
+                r["deduct_ratio"] = (float(dnp) / pnp_f
+                                     if pnp_f == pnp_f and abs(pnp_f) > 1e-6 else np.nan)
+                inv_f = float(inv) if pd.notna(inv) else 0.0
+                fv_f = float(fv) if pd.notna(fv) else 0.0
+                r["invest_income"] = float(inv) if pd.notna(inv) else np.nan
+                r["invest_ratio"] = ((inv_f + fv_f) / pnp_f
+                                     if pnp_f == pnp_f and abs(pnp_f) > 1e-6 else np.nan)
+            if i0.get("REPORT_DATE") is not None:
+                r["income_period"] = str(i0["REPORT_DATE"])[:10]
+    except Exception:
+        pass
     return r
 
 
@@ -777,3 +808,82 @@ def deep_check(candidates: pd.DataFrame, cfg: Config,
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
     return pd.DataFrame(rows)
+
+
+INCOME_COLS = ["deduct_np", "deduct_yoy", "deduct_ratio", "invest_income", "invest_ratio"]
+
+
+def enrich_income(df: pd.DataFrame, cfg: Config, deadline: float | None = 150.0,
+                  concurrency: int = 8) -> pd.DataFrame:
+    """给已有 top/deep 表补扣非净利/投资收益口径（只抓利润表一次/只）。
+
+    用途：复用旧库（_run_from_db）时 deep.csv 是旧代码产物、没有扣非列，
+    而 AI 判断"利润是否主营来的"离不开它。并发+熔断，失败静默留 NaN（不阻塞 run）。
+    返回新表（不原地改），缺列补 NaN。
+    """
+    import time
+    from concurrent import futures as cf
+
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    for c in INCOME_COLS:
+        if c not in df.columns:
+            df[c] = np.nan
+    codes = [str(c).zfill(6) for c in df["code"].tolist()]
+    got: dict[str, dict] = {}
+
+    def _one(code: str) -> tuple[str, dict]:
+        inc = fetch_income(code, size=4)
+        if inc.empty:
+            return code, {}
+        inc["_dt"] = pd.to_datetime(inc["REPORT_DATE"], errors="coerce")
+        inc = inc.dropna(subset=["_dt"]).sort_values("_dt")
+        i0 = inc.iloc[-1]
+        pnp = i0.get("PARENT_NETPROFIT")
+        dnp = i0.get("DEDUCT_PARENT_NETPROFIT")
+        pnp_f = float(pnp) if pd.notna(pnp) else np.nan
+        out: dict = {}
+        if pd.notna(dnp):
+            inv = i0.get("INVEST_INCOME")
+            fv = i0.get("FAIRVALUE_CHANGE_INCOME")
+            inv_f = float(inv) if pd.notna(inv) else 0.0
+            fv_f = float(fv) if pd.notna(fv) else 0.0
+            out["deduct_np"] = float(dnp)
+            out["deduct_yoy"] = (float(i0["DEDUCT_PARENT_NETPROFIT_YOY"])
+                                 if pd.notna(i0.get("DEDUCT_PARENT_NETPROFIT_YOY")) else np.nan)
+            out["deduct_ratio"] = (float(dnp) / pnp_f
+                                   if pnp_f == pnp_f and abs(pnp_f) > 1e-6 else np.nan)
+            out["invest_income"] = float(inv) if pd.notna(inv) else np.nan
+            out["invest_ratio"] = ((inv_f + fv_f) / pnp_f
+                                   if pnp_f == pnp_f and abs(pnp_f) > 1e-6 else np.nan)
+        return code, out
+
+    t0 = time.time()
+    ex = cf.ThreadPoolExecutor(max_workers=max(1, concurrency))
+    try:
+        futs = {}
+        for c in codes:
+            if deadline is not None and (time.time() - t0) > deadline:
+                break
+            futs[ex.submit(_one, c)] = c
+        for f in cf.as_completed(futs, timeout=None):
+            try:
+                c, v = f.result()
+                if v:
+                    got[c] = v
+            except Exception:
+                pass
+            if deadline is not None and (time.time() - t0) > deadline:
+                print(f"[income] 已达 {deadline:.0f}s 熔断，扣非口径覆盖 {len(got)}/{len(codes)} 只",
+                      file=sys.stderr)
+                break
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    for k, v in got.items():
+        m = df["code"].astype(str).str.zfill(6) == k
+        for c2 in INCOME_COLS:
+            if c2 in v:
+                df.loc[m, c2] = v[c2]
+    print(f"[income] 扣非/投资收益口径覆盖 {len(got)}/{len(codes)} 只")
+    return df

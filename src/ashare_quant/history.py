@@ -40,6 +40,8 @@ DEEP_COLS = [
     "close_vs_cost", "conc90", "conc70", "peak_state", "chip_adj", "chip_tag",
     "pattern_yearly", "pattern_platform", "pattern_adj", "rec", "badges",
     "hard_risk", "score", "score_adj", "rank",
+    # 利润质量口径（2026-12 加）：扣非同比 / 投资收益占归母比 → 判断"真成长 vs 账面增长"
+    "deduct_np", "deduct_yoy", "deduct_ratio", "invest_income", "invest_ratio",
 ]
 
 _PANEL_PREFIX = "panel_"

@@ -25,7 +25,7 @@ from .config import Config
 from .core import apply_deep_adj, deep_archive_frame, deep_with_retry
 from . import dailydb
 from . import pull
-from .deep import deep_check
+from .deep import deep_check, enrich_income
 from .deep_bs import deep_check_from_baostock
 from .factors import (add_momentum_columns, annualized_vol, attribution_block,
                       compute_factors, factor_targets, variance_attribution,
@@ -349,6 +349,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     ai_text = ""
     if cfg.ai_api_key:
         print("[6/6] AI 解读...")
+        deep_disp = _ensure_income(deep_disp, cfg)
         ai_text = ai_interpret(cfg, top.to_dict(orient="records"),
                                deep_disp.to_dict(orient="records") if not deep_disp.empty else [], meta)
         if ai_text:
@@ -360,6 +361,23 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     _print_backtest(bt, cfg)
     _print_top(top)
     return top
+
+
+def _ensure_income(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    """扣非/投资收益口径缺失时补抓一次（旧库产物/baostock 降级路径），失败静默不影响出榜。
+
+    AI 判断"利润是不是主营来的"依赖它；缺失时事实包显示 —，判断层会自行声明数据不足。
+    """
+    if df is None or df.empty:
+        return df
+    try:
+        if "deduct_ratio" in df.columns and pd.to_numeric(
+                df["deduct_ratio"], errors="coerce").notna().any():
+            return df
+        return enrich_income(df, cfg, deadline=90.0)
+    except Exception as e:
+        print(f"[income] 补抓扣非口径失败（不影响出榜）：{e}", file=sys.stderr)
+        return df
 
 
 def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
@@ -437,6 +455,7 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
     ai_text = ""
     if cfg.ai_api_key:
         print("[run] AI 解读（读库数据）...")
+        deep = _ensure_income(deep, cfg)
         ai_text = ai_interpret(cfg, top.to_dict(orient="records"),
                                deep.to_dict(orient="records") if not deep.empty else [], meta)
         if ai_text:

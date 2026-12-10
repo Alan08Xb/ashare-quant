@@ -298,6 +298,17 @@ class Config:
         # 数据全喂 50 只会稀释模型对每只的关注，重点标的给足数字、其余归类即可。
         self.ai_deep_top: int = _env("AI_DEEP_TOP", 10)
 
+        # ---- AI 解读输出形态（v7：程序给事实与纪律，AI 给判断）----
+        # digest = 结论先行 + 程序 TOP10 解读 + AI 自选补充 + 黄金坑/价值陷阱（默认，
+        #          网页/md/飞书都只推它）；full = 旧三节长文（基本面/技术/终审），只归档不推送。
+        self.ai_style: str = (os.environ.get("AI_STYLE") or "digest").strip().lower()
+        # 解读正文上限（字，去空白）：用户约束 ≤8000。超限先要求模型压缩重写一次，仍超则截断并标注。
+        self.ai_digest_chars: int = _env("AI_DIGEST_CHARS", 8000)
+        # 程序 TOP N（事实包里的重点标的，确定性排序：档位 优质>一般>有雷，再按精调分）
+        self.ai_focus_n: int = _env("AI_FOCUS_N", 10)
+        # AI 自选上限（AI 自己评的重点，与程序 TOP N 重合部分渲染时去重）
+        self.ai_cand_n: int = _env("AI_CAND_N", 10)
+
         # ---- 量比过滤（不进加权分，只做剔除/加分）----
         # 量比=当日量/过去5日均量，单日情绪噪声大，做加权因子会让排名日频跳动。
         # 用法：量比≥vol_ratio_exclude 且当日涨幅≥vol_ratio_exclude_pct → 当日过热追高，清洗层剔除；

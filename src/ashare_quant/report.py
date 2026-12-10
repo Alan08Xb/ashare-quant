@@ -349,29 +349,39 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
     # 深度校验卡片
     deep_html = ""
     if deep is not None and not deep.empty:
-        dcols = [c for c in ["code", "name", "buy", "stop", "ma20", "main_cost", "conc90", "chip_adj", "pattern_adj", "rec", "badges"] if c in deep.columns]
+        deep_p = deep.copy()
+        for c in ("deduct_ratio", "invest_ratio"):
+            if c in deep_p.columns:
+                fmt = (lambda v: "—" if pd.isna(v) else f"{v:+.0%}") if c == "invest_ratio" \
+                    else (lambda v: "—" if pd.isna(v) else f"{v:.0%}")
+                deep_p[c] = pd.to_numeric(deep_p[c], errors="coerce").map(fmt)
+        dcols = [c for c in ["code", "name", "buy", "stop", "ma20", "main_cost", "conc90",
+                             "deduct_ratio", "invest_ratio", "chip_adj", "pattern_adj",
+                             "rec", "badges"] if c in deep_p.columns]
         if dcols:
             dheads = {"code": "代码", "name": "名称", "buy": "建议买入", "stop": "止损参考",
                       "ma20": "20日线", "main_cost": "30日主力成本", "conc90": "90%筹码集中度",
+                      "deduct_ratio": "扣非/归母", "invest_ratio": "投资+公允/归母",
                       "chip_adj": "筹码调整", "pattern_adj": "形态加分", "rec": "规则建议", "badges": "信号徽章"}
             dthead = "".join(f"<th>{dheads.get(c, c)}</th>" for c in dcols)
             dtrs = []
-            for _, r in deep[dcols].iterrows():
+            for _, r in deep_p[dcols].iterrows():
                 dtrs.append("<tr>" + "".join(f"<td>{_cell(r[c])}</td>" for c in dcols) + "</tr>")
             deep_html = f"""
 <div class="card">
-  <h3>深度校验 <span class="tag">基本面 / 技术面 / 雷区</span></h3>
-  <p class="hint">规则建议标签仅用于归类，非荐股；带 ⚠/❌ 的雷区项请自行核对原始财报。</p>
+  <h3>深度校验 <span class="tag">基本面 / 利润质量 / 筹码 / 雷区</span></h3>
+  <p class="hint">「扣非/归母」&lt;70% 或「投资+公允/归母」&gt;50% = 利润不是主营来的，分数要打折。
+  规则建议标签仅用于归类，非荐股；带 ⚠/❌ 的雷区项请自行核对原始财报。</p>
   <div style="overflow-x:auto"><table><thead><tr>{dthead}</tr></thead>
   <tbody>{chr(10).join(dtrs)}</tbody></table></div>
 </div>"""
 
-    # AI 解读卡片：卡片截图/网页里都能看到完整解读（飞书卡片只放前 3500 字）
+    # AI 判断卡片（结论先行：放在榜单之前，读者第一眼看到的就是判断）
     ai_html = ""
     if ai_text and ai_text.strip():
         ai_html = f"""
 <div class="card">
-  <h3>AI 解读 <span class="tag">模型生成 · 请自行核对数据</span></h3>
+  <h3>AI 判断 <span class="tag">程序给事实 · AI 给判断 · 请自行核对数据</span></h3>
   <div class="ai">{_md_to_html(ai_text)}</div>
 </div>"""
 
@@ -419,13 +429,14 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
 {bt_html}
 {_health_html(bt)}
 
+{ai_html}
+
 <div class="card">
   <h3>Top 组合</h3>
   <div style="overflow-x:auto"><table><thead><tr>{thead}</tr></thead>
   <tbody>{tbody}</tbody></table></div>
 </div>
 {deep_html}
-{ai_html}
 <p class="disclaimer">仅供研究参考，不构成投资建议。数据来自东方财富公开接口，可能存在缺失或延迟。</p>
 </div></body></html>"""
 
@@ -478,7 +489,7 @@ def write_reports(top: pd.DataFrame, meta: dict, backtest: dict, cfg: Config,
     json_path = os.path.join(cfg.report_dir, "latest.json")
     if ai_text:
         with open(md_path, "w", encoding="utf-8") as f:
-            f.write(md + "\n\n" + ai_text + "\n")
+            f.write("## AI 判断（程序给事实，AI 给判断）\n\n" + ai_text + "\n\n" + md + "\n")
     else:
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(md)

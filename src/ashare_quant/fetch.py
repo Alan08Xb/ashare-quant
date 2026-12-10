@@ -288,6 +288,24 @@ def fetch_balance(code: str, size: int = 4) -> pd.DataFrame:
     return df
 
 
+def fetch_income(code: str, size: int = 4) -> pd.DataFrame:
+    """利润表（季频，累计口径）：归母/扣非归母、扣非同比、投资收益、公允价值变动。
+
+    这两个字段是识别「利润不是主营来的」唯一官方口径：
+    归母同比会被低基数/一次性损益放大（歌华有线归母 +7146%，投资收益 1.33 亿 > 归母 1.24 亿）。
+    只看同比/ROE 的阈值规则永远发现不了这种口径失效，必须把扣非和投资口径喂给判断层。
+    """
+    cols = ("SECUCODE,REPORT_DATE,REPORT_TYPE,TOTAL_OPERATE_INCOME,PARENT_NETPROFIT,"
+            "DEDUCT_PARENT_NETPROFIT,DEDUCT_PARENT_NETPROFIT_YOY,INVEST_INCOME,"
+            "FAIRVALUE_CHANGE_INCOME")
+    df = _f10_finance("RPT_F10_FINANCE_GINCOME", code, cols, size)
+    for c in ["TOTAL_OPERATE_INCOME", "PARENT_NETPROFIT", "DEDUCT_PARENT_NETPROFIT",
+              "DEDUCT_PARENT_NETPROFIT_YOY", "INVEST_INCOME", "FAIRVALUE_CHANGE_INCOME"]:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
+
+
 def fetch_kline_close(code: str, beg: str, end: str) -> pd.Series:
     """拉单只个股日线收盘价（前复权，只取日期+收盘，轻量）。返回 index=date 的 close Series。"""
     market = "1" if code.startswith(("6", "9")) else "0"

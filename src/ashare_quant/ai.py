@@ -1,24 +1,23 @@
-"""可选的 AI 解读：借鉴 TradingAgents 的多智能体思路（简化版）。
+"""可选的 AI 解读 —— 分工是「程序给事实和纪律，AI 给判断」（v7，2026-12-11）。
 
-TradingAgents 的精髓不是“LLM 选股”，而是**决策结构**：
-  多个独立分析师各看一个维度 → 多空辩论 → 交易员下决定 → 风控/组合经理终审，
-  且强调 point-in-time（只准用当天已发布的数据，防前视）。
+为什么这样分：
+  - 事实（价格/财务/筹码/因子/扣非净利/投资收益）由程序抓、由程序算 → 零误差，
+    LLM 复述只会引入错误（曾把 nan 编成具体数字，也曾张冠李戴）。
+  - 分类（优质/一般/有雷）由规则判定 → 跨 run 可复现。LLM 判档实测会翻
+    （2026-12-09 鸿富诚同一数据判"优质"又判"一般"）。
+  - 判断（口径是否失效、谁是真正的机会、什么条件下作废）只能由 AI 做 ——
+    阈值规则天生看不见「归母 +7146% 但投资收益 1.33 亿 > 归母 1.24 亿」这类矛盾。
 
-本模块把它落地为两次 LLM 调用：
-  第1轮（并行视角）：基本面分析师 / 技术·筹码分析师 各写一段独立评估
-  第2轮（决策终审）：交易员汇总两份评估给出 买入/观察/回避 + 理由，风控官挑毛病
-未配置 AI_API_KEY 时优雅跳过。单次调用模式（AI_MULTI_ROLE=0）保留为兜底。
+输出形态（AI_STYLE=digest，默认；网页 md 飞书三处同一份文本）：
+  结论（档位计数由程序给，AI 写原因）→ 程序 TOP10 逐只解读 → AI 自选补充
+  （与程序 TOP10 重合的渲染时去重）→ 回避清单 → 黄金坑 / 价值陷阱 → 数据边界
 
-喂料策略（P0/P1）：
-  - 候选行按 code 对齐 top/deep（二者顺序不可假设一致，zip 会错位）；
-  - 前 cfg.ai_deep_top 只给“估值行 + 深度数字行”两行（重点标的），其余只给
-    一行速览——数据全喂 50 只会稀释模型注意力；
-  - 深度数字行把徽章背后的原始数字（ROE 值/负债/现金流/获利盘/集中度/大基金
-    环比等）喂给 AI，避免模型只看到离散徽章结论。
+AI_STYLE=full 保留旧的「基本面 / 技术筹码 / 交易员终审」三节长文，只归档不推送。
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -29,14 +28,29 @@ import requests
 from .config import Config, weights_label
 
 _SYSTEM = (
-    "你是资深A股研究员。只依据给你的数据做判断，数据里没有的信息就说不确定，"
-    "绝不编造财报数字、新闻或未来走势。输出用中文，简洁、给结论也给理由。"
+    "你是写交易备忘录的A股研究员。只能使用我给你的事实包里出现的数字，"
+    "不得引入外部新闻、政策、传闻，不得推算事实包没给的比率，不得预测涨跌幅度。"
+    "判断要落到可验证的条件上：价格位、财报口径、筹码位置。"
+    "文风：结论先行、句子短、只讲有信息量的话，不写『注意风险』『值得关注』这类空话。"
     "所有产出仅供个人研究参考，不构成投资建议。"
 )
 
 _DATA_NOTE = (
-    "注意：以上均为程序抓取的截至运行日已公开数据（财务为最新已披露一期、行情为当日快照）。"
-    "不要假设任何未发布的信息。"
+    "事实包里的财务为最新已披露一期（累计口径），行情为当日快照；"
+    "没有的字段显示 —，不要猜测，也不要当作 0。"
+)
+
+# 固定判据（用户定稿，必须原样进 prompt；这两条是解读的价值观锚）
+_RULES = (
+    "【固定判据·黄金坑】好基本面（高ROE+强现金流+低负债）+ 好筹码（主力浮亏吸筹+缩量止跌）"
+    "+ 好周期（底部边际改善）→ 分批左侧潜伏，严守止损。\n"
+    "【固定判据·价值陷阱】坏基本面（低ROE/假现金流/高负债/高商誉）+ 坏筹码（主力浮盈派发/分散缩量）"
+    "+ 坏周期（结构下行）→ 无论跌多深，不碰。\n"
+    "【利润质量红线】扣非/归母 <70% 或（投资收益+公允价值变动）/归母 >50% → 利润不是主营来的，"
+    "分数再高也要打折，写清是哪一项撑起来的。\n"
+    "【高负债要分性质】负债率>70% 但现金/净利>2 且经营现金流为正 → 可能是预收/应付占款，"
+    "不能一律判雷，要写明需核查负债结构。\n"
+    "【筹码与基本面对立】ROE高但获利盘>90%、价高于主力成本线>10% → 明确写『等回踩不追』。"
 )
 
 
@@ -56,101 +70,279 @@ def _num(v, fmt="{:.2f}") -> str:
         return str(v)
 
 
-def _deep_numbers(d: dict, cfg: Config) -> str:
-    """深度数字行：把徽章背后的原始数字喂给 AI（字段缺失显示 —，不硬凑）。"""
-    segs: list[str] = []
-
-    # 基本面数字：徽章只给离散结论（如 ROE 3/3年），这里给连续值（31% 还是 16% 差很多）
-    fs: list[str] = []
-    roe = _num(d.get("roe_recent"), "{:.0f}%")
-    if roe != "—":
-        s = f"ROE {roe}({_num(d.get('roe_n'), '{:.0f}')}/{_num(d.get('roe_years'), '{:.0f}')}年)"
-        cv = d.get("roe_cv")
-        if cv is not None and cv == cv and cv <= cfg.roe_cv_max:
-            s += "·稳定✓"
-        fs.append(s)
-    for label, key, fmt in (("净利", "np_yoy", "{:+.0f}%"), ("营收", "revenue_yoy", "{:+.0f}%"),
-                            ("毛利", "gross_margin", "{:.0f}%"), ("负债", "debt", "{:.0f}%"),
-                            ("现金/净利", "cash_ratio_w", "{:.2f}")):
-        v = _num(d.get(key), fmt)
-        if v != "—":
-            fs.append(f"{label} {v}")
-    if not any(x.startswith("现金/净利") for x in fs):
-        v = _num(d.get("cash_ratio"), "{:.2f}")
-        if v != "—":
-            fs.append(f"现金/净利 {v}")
-    for label, key, fmt in (("应收", "ar_ratio", "{:.0%}"), ("商誉", "goodwill_ratio", "{:.0%}")):
-        v = _num(d.get(key), fmt)
-        if v != "—":
-            fs.append(f"{label} {v}")
-    if fs:
-        segs.append("基本面: " + " ".join(fs))
-
-    # 筹码数字：获利盘/价差/集中度/量比，判断“追高接盘”与“主力浮盈”的依据
-    cs: list[str] = []
-    if d.get("chip_ok"):
-        cs.append(f"获利盘{_num(d.get('profit'), '{:.0%}')}")
-        cs.append(f"价/成本线{_num(d.get('close_vs_cost'), '{:+.0%}')}")
-        cs.append(f"90%集中{_num(d.get('conc90'), '{:.0%}')}")
-        cs.append(f"量比{_num(d.get('vol_ratio'), '{:.2f}')}")
-        cs.append(f"主力成本{_num(d.get('main_cost'), '{:.2f}')}")
-    if cs:
-        segs.append("筹码: " + " ".join(cs))
-
-    # 大基金：状态 + 持股比例环比 + 机构名（前2家），减持/新进是强信号
-    fst = d.get("fund_state")
-    if fst and fst != "无":
-        s = f"大基金{fst}"
-        rc = d.get("ratio_change")
-        if rc is not None and rc == rc:
-            s += f"({rc:+.1f}pp)"
-        nm = d.get("names")
-        if nm:
-            s += "·" + ",".join(str(x) for x in nm[:2])
-        segs.append(s)
-
-    pat = [t for f, t in (("pattern_yearly", "回踩年线✓"), ("pattern_platform", "平台突破✓"))
-           if d.get(f)]
-    if pat:
-        segs.append("形态: " + " ".join(pat))
-
-    return " | ".join(segs)
+def _clip(s, n: int) -> str:
+    """截断长文本（AI 单条超长时避免整段爆掉），中文按字符计。"""
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
 
 
-def _stock_lines(top: list[dict], deep: list[dict], cfg: Config, limit: int = 0) -> str:
-    """候选行文本（按 code 对齐 top/deep——二者顺序不可假设一致，zip 会错位）。
+# ---------------- 规则分档（2026-12-11 修量纲） ----------------
 
-    limit>0 时只输出前 limit 只；0 表示全部。
-    前 cfg.ai_deep_top 只输出“估值行 + 深度数字行”两行（重点标的），其余只输出
-    一行速览。深检数据缺失(降级源/熔断)时该股自动退化为速览行，不硬凑数字。
+def _fnum(x) -> float | None:
+    """宽松数值化：None/NaN/非数值 → None（供规则分档判空，不抛错）。"""
+    try:
+        v = float(x)
+        return None if v != v else v
+    except (TypeError, ValueError):
+        return None
+
+
+def grade_stock(row: dict, cfg: Config | None = None) -> str:
+    """按深度/快照字段规则分档：优质 / 一般 / 有雷（跨 run 可复现）。
+
+    ⚠ 量纲（2026-12-11 修的 bug）：深检 F10 与快照的 debt 是**百分数**
+    （17.2 = 17.2%），旧实现拿 0.70 去比 → 全榜 50 只恒判"有雷"、三档坍缩成一档，
+    AI 被迫给 50 只雷票各写理由（12-10 实测 14,228 字）。这里按百分数判，
+    并对历史上按小数存的输入（|v|≤1）自动换算，两种口径都能用。
+    ROE 取值链 roe → roe_recent → roe_w：深检行只有 roe_recent（旧实现读 roe 恒 None，
+    ROE 检查从未生效）。
+
+    雷区优先，命中任一即"有雷"：
+      hard_risk(深检硬雷) / ROE<0 / 现金含量<0 / 负债率>70% / 商誉>20% / 净利同比<-20%
+    优质需同时满足：
+      ROE 达标年数≥2（缺 roe_years 的速览行退而求其次：ROE≥min 且 净利同比≥0）
+      + 现金含量≥0.8 + 毛利≥25% + 负债率≤60% + 商誉<10%（缺省不拦）
+    其余：一般。
     """
-    deep_by = {str(d.get("code", "")).zfill(6): d for d in deep}
-    pool = top[:limit] if limit and limit > 0 else top
-    lines: list[str] = []
-    for i, t in enumerate(pool, 1):
-        code = str(t.get("code", "")).zfill(6)
-        d = deep_by.get(code) or {}
-        name = d.get("name") or t.get("name", "")
-        score = t.get("score_adj", t.get("score", ""))
-        fc = t.get("floatcap")
-        fc_s = f"{fc / 1e8:.0f}亿" if isinstance(fc, (int, float)) and fc == fc else "—"
-        quick = (
-            f"{i}. {name}({code}) {t.get('industry', '')} 现价{_num(t.get('price'), '{:.2f}')} "
-            f"今{_num(t.get('pct'), '{:+.2f}%')} 60日{_num(t.get('ret_60'), '{:+.1f}%')} "
-            f"PE{_num(t.get('pe'), '{:.1f}')} PB{_num(t.get('pb'), '{:.2f}')} "
-            f"流通{fc_s} 换手{_num(t.get('turnover'), '{:.1f}%')} 综合分{score} | "
-            f"{d.get('rec', '—')} | 买入{_num(d.get('buy'), '{:.2f}')}/止损{_num(d.get('stop'), '{:.2f}')} | "
-            f"{d.get('badges', '—')}"
-        )
-        if i <= cfg.ai_deep_top and d:
-            deep_line = _deep_numbers(d, cfg)
-            lines.append(quick)
-            if deep_line:
-                lines.append(f"    · {deep_line}")
-        else:
-            lines.append(quick)
-    return "\n".join(lines)
+    roe_min = float(getattr(cfg, "roe_min", 15.0) or 15.0)
+    roe = _fnum(row.get("roe"))
+    if roe is None:
+        roe = _fnum(row.get("roe_recent"))
+    if roe is None:
+        roe = _fnum(row.get("roe_w"))
+    # 现金含量用**最新年报口径**（cash_ratio = 每股经营现金流/每股收益）：
+    # 三期加权值（cash_ratio_w）对单期波动极敏感，实测艾比森最新年报 3.26 而加权 -1.41，
+    # 用加权值会把现金流健康的票判成雷。加权值只作为参考喂给判断层。
+    cash = _fnum(row.get("cash_ratio"))
+    if cash is None:
+        cash = _fnum(row.get("cash_ratio_w"))
+    debt = _fnum(row.get("debt"))
+    if debt is not None and abs(debt) <= 1.0:      # 兼容小数写法（0.45 = 45%）
+        debt *= 100.0
+    gw = _fnum(row.get("goodwill_ratio"))
+    gm = _fnum(row.get("gross_margin"))
+    npy = _fnum(row.get("np_yoy"))
+    ry = _fnum(row.get("roe_years"))
+    if bool(row.get("hard_risk")):
+        return "有雷"
+    if roe is not None and roe < 0:
+        return "有雷"
+    if cash is not None and cash < 0:
+        return "有雷"
+    if debt is not None and debt > 70:
+        return "有雷"
+    if gw is not None and gw > 0.20:
+        return "有雷"
+    if npy is not None and npy < -20:
+        return "有雷"
+    if ry is not None and ry >= 2:
+        ok = ((cash is None or cash >= 0.8) and (gm is None or gm >= 25)
+              and (debt is None or debt <= 60) and (gw is None or gw < 0.10))
+        return "优质" if ok else "一般"
+    if roe is not None and roe >= roe_min and (npy is None or npy >= 0) and (gm is None or gm >= 25):
+        return "优质"
+    return "一般"
 
+
+_GRADE_RANK = {"优质": 0, "一般": 1, "有雷": 2}
+
+
+def _merge_row(t: dict, d: dict) -> dict:
+    """合并快照行与深检行：**深检优先**（财务是三期加权口径、筹码/技术更全），
+    快照只补深检缺的字段（价格、涨跌、因子分、行业等）。空值不覆盖。"""
+    row = dict(t or {})
+    for k, v in (d or {}).items():
+        if v is None or v == "" or (isinstance(v, float) and v != v):
+            continue
+        row[k] = v
+    return row
+
+
+def grade_groups(top: list[dict], deep: list[dict],
+                 cfg: Config | None = None) -> dict[str, list[tuple[str, str]]]:
+    """top/deep → {档位: [(名称, 代码), ...]}。深检行数字最全，优先用。"""
+    dmap: dict[str, dict] = {}
+    for r in deep:
+        c = str(r.get("code", "")).zfill(6)
+        dmap.setdefault(c, r)
+    groups = {"优质": [], "一般": [], "有雷": []}
+    for r in top:
+        c = str(r.get("code", "")).zfill(6)
+        name = str(r.get("name", ""))
+        groups[grade_stock(_merge_row(r, dmap.get(c, {})), cfg)].append((name, c))
+    return groups
+
+
+def program_focus(top: list[dict], deep: list[dict], cfg: Config,
+                  n: int | None = None) -> list[dict]:
+    """程序侧确定性 TOP N：档位 优质>一般>有雷，同档按精调分降序。
+
+    这是"程序 TOP10"，AI 要逐只解读；AI 另有自己的 TOP10（top_ai）。
+    档位优先于分数是刻意的：分数是因子线性加权，识别不了"利润不是主营来的"，
+    档位至少把硬雷和亏损挡在后面。
+    """
+    n = int(n or cfg.ai_focus_n)
+    dmap = {str(r.get("code", "")).zfill(6): r for r in deep}
+    rows = []
+    for t in top:
+        c = str(t.get("code", "")).zfill(6)
+        d = dmap.get(c, {})
+        m = _merge_row(t, d)
+        s = _fnum(t.get("score_adj"))
+        if s is None:
+            s = _fnum(t.get("score"))
+        rows.append({"t": t, "d": d, "row": m, "code": c, "grade": grade_stock(m, cfg),
+                     "score": s if s is not None else -1e9})
+    def _key(r: dict):
+        sc = r.get("score")
+        return (int(_GRADE_RANK.get(str(r.get("grade")), 3)),
+                -float(sc) if isinstance(sc, (int, float)) else 1e9)
+    rows.sort(key=_key)
+    return rows[:max(1, n)]
+
+
+def _factor_contrib(t: dict, cfg: Config) -> str:
+    """因子分解与主贡献项（程序算，免得 AI 自己乘错）。"""
+    w = {"V": float(getattr(cfg, "w_value", 0.3)), "Q": float(getattr(cfg, "w_quality", 0.4)),
+         "M": float(getattr(cfg, "w_momentum", 0.15)), "L": float(getattr(cfg, "w_lowvol", 0.15))}
+    parts, best = [], None
+    for k, col in (("V", "f_value"), ("Q", "f_quality"), ("M", "f_momentum"), ("L", "f_lowvol")):
+        z = _fnum(t.get(col))
+        if z is None:
+            continue
+        c = z * w[k]
+        parts.append(f"{k}{z:+.2f}×{w[k]:.2f}")
+        if best is None or c > best[1]:
+            best = (k, c)
+    if not parts:
+        return ""
+    name = {"V": "价值", "Q": "质量", "M": "动量", "L": "低波"}
+    tail = f"｜主贡献 {name[best[0]]}{best[1]:+.2f}" if best else ""
+    return " ".join(parts) + tail
+
+
+def _facts_line(i: int, r: dict, cfg: Config) -> str:
+    """单只事实（3 行）：所有数字由程序格式化，AI 只能引用这些。"""
+    t, d, row = r["t"], r["d"], r["row"]
+    code, name = r["code"], str(t.get("name", ""))
+    fc = _fnum(t.get("floatcap"))
+    fc_s = f"{fc / 1e8:.0f}亿" if fc else "—"
+    l1 = (f"{i}. {name}({code}) {t.get('industry', '—')}｜档={r['grade']}"
+          f"｜规则建议={d.get('rec', '—')}｜精调分{_num(t.get('score_adj'), '{:.2f}')}"
+          f"(榜#{_num(t.get('rank'), '{:.0f}')})｜现价{_num(t.get('price'))} "
+          f"今{_num(t.get('pct'), '{:+.2f}%')} 60日{_num(t.get('ret_60'), '{:+.1f}%')} "
+          f"PE{_num(t.get('pe'), '{:.1f}')} PB{_num(t.get('pb'))} 流通{fc_s} "
+          f"换手20日{_num(t.get('turnover20'), '{:.2f}%')}")
+    cash = _fnum(row.get("cash_ratio"))
+    cashw = _fnum(row.get("cash_ratio_w"))
+    cash_s = _num(cash)
+    if cashw is not None and cash is not None:
+        cash_s += f"(三期加权{cashw:.2f})"
+    l2 = ("  财务: "
+          f"ROE最近{_num(row.get('roe_recent'), '{:.1f}')}%"
+          f"({_num(row.get('roe_n'), '{:.0f}')}/{_num(row.get('roe_years'), '{:.0f}')}年达标) "
+          f"加权{_num(row.get('roe_w'), '{:.1f}')}% 现金/净利{cash_s} "
+          f"毛利{_num(row.get('gross_margin'), '{:.1f}')}% 负债{_num(row.get('debt'))}% "
+          f"应收/营收{_num(row.get('ar_ratio'), '{:.0%}')} "
+          f"商誉/净资产{_num(row.get('goodwill_ratio'), '{:.1%}')}"
+          f"｜利润质量: 扣非同比{_num(row.get('deduct_yoy'), '{:+.1f}%')} "
+          f"扣非/归母{_num(row.get('deduct_ratio'), '{:.0%}')} "
+          f"投资+公允/归母{_num(row.get('invest_ratio'), '{:+.0%}')}")
+    pat = [x for f, x in (("pattern_yearly", "回踩年线"), ("pattern_platform", "平台突破")) if d.get(f)]
+    l3 = ("  筹码/技术: "
+          f"获利盘{_num(d.get('profit'), '{:.0%}')} "
+          f"价/成本线{_num(d.get('close_vs_cost'), '{:+.1%}')} "
+          f"90%集中{_num(d.get('conc90'), '{:.0%}')} 量比{_num(d.get('vol_ratio'))} "
+          f"均线{d.get('ma_state', '—')} 主力成本{_num(d.get('main_cost'))} "
+          f"买点{_num(d.get('buy'))}/止损{_num(d.get('stop'))}")
+    if pat:
+        l3 += " 形态:" + ",".join(pat)
+    fac = _factor_contrib(t, cfg)
+    if fac:
+        l3 += "｜因子 " + fac
+    return "\n".join([l1, l2, l3])
+
+
+def _facts(top: list[dict], deep: list[dict], cfg: Config) -> str:
+    """全部候选的事实包（覆盖全榜，AI 才能做横向对比与"规则口径失效"判断）。"""
+    dmap = {str(r.get("code", "")).zfill(6): r for r in deep}
+    rows = []
+    for t in top:
+        c = str(t.get("code", "")).zfill(6)
+        d = dmap.get(c, {})
+        m = _merge_row(t, d)
+        s = _fnum(t.get("score_adj"))
+        if s is None:
+            s = _fnum(t.get("score"))
+        rows.append({"t": t, "d": d, "row": m, "code": c,
+                     "grade": grade_stock(m, cfg), "score": s if s is not None else -1e9})
+    return "\n".join(_facts_line(i, r, cfg) for i, r in enumerate(rows, 1))
+
+
+def _prev_top_codes(cfg: Config) -> tuple[str, set[str]] | None:
+    """前一交易日快照里 rank≤top_n 的代码集合（判"榜单重合"）；返回 (日期, 代码集) 或 None。"""
+    import csv as _csv
+    import glob
+    today = dt.date.today().strftime("%Y%m%d")
+    cands = [p for p in glob.glob(os.path.join(getattr(cfg, "history_dir", ""), "*.csv"))
+             if re.match(r"^\d{8}\.csv$", os.path.basename(p))]
+    prev = [p for p in cands if os.path.basename(p)[:8] < today]
+    if not prev:
+        return None
+    path = sorted(prev)[-1]
+    try:
+        out = set()
+        with open(path, encoding="utf-8-sig") as f:
+            for row in _csv.DictReader(f):
+                rk = _fnum(row.get("rank"))
+                if rk is not None and rk <= float(getattr(cfg, "top_n", 50)):
+                    out.add(str(row.get("code", "")).zfill(6))
+        return (os.path.basename(path)[:8], out) if out else None
+    except Exception:
+        return None
+
+
+def _context(meta: dict, top: list[dict], cfg: Config) -> str:
+    """组合层与数据可信度（程序口径，AI 不得改写数字）。"""
+    segs = [f"股票池：{meta.get('universe', '—')}",
+            f"因子权重(目标方差占比)：{weights_label(meta)}"]
+    if meta.get("data_time"):
+        segs.append(f"快照时刻：{meta['data_time']}"
+                    + ("（复用当日已落库快照，非实时）" if meta.get("stale_db") else ""))
+    if meta.get("degraded"):
+        segs.append("⚠ 数据已降级（非东财源）：行业/动量/深检可能缺失，综合分不可比")
+    cov = _fnum(meta.get("kline_coverage"))
+    if cov is not None:
+        segs.append(f"K线覆盖 {cov:.0%}"
+                    + ("（<90%：动量/流动性/低波对缺失股票静默失效）" if cov < 0.9 else "（完整）"))
+    va = meta.get("var_attr") or {}
+    tgt = meta.get("target") or {}
+    if va and tgt:
+        nm = {"f_value": "价值", "f_quality": "质量", "f_momentum": "动量", "f_lowvol": "低波"}
+        segs.append("实测方差占比：" + "·".join(
+            f"{nm[k]}{float(va[k]):.0%}(目标{float(tgt.get(k, 0)):.0%})"
+            for k in nm if k in va))
+    if meta.get("var_attr_warn"):
+        segs.append("归因偏离告警：" + "、".join(map(str, meta["var_attr_warn"])))
+    if meta.get("report_period"):
+        segs.append(f"财务截至 {meta['report_period']}（披露 {meta.get('notice_date_max', '—')}）")
+    inds: dict[str, int] = {}
+    for t in top:
+        k = str(t.get("industry") or "—")
+        inds[k] = inds.get(k, 0) + 1
+    if inds:
+        top3 = sorted(inds.items(), key=lambda kv: -kv[1])[:3]
+        segs.append(f"榜内行业 {len(inds)} 个，最多：" + "、".join(f"{k}{v}只" for k, v in top3))
+    prev = _prev_top_codes(cfg)
+    if prev:
+        pday, pcodes = prev
+        cur = {str(t.get("code", "")).zfill(6) for t in top}
+        segs.append(f"与上一存档（{pday}）榜单重合 {len(cur & pcodes)}/{len(cur)} 只"
+                    f"（新进 {len(cur - pcodes)} 只）")
+    return "\n".join(segs)
+
+
+# ---------------- AI 调用 ----------------
 
 def _call(cfg: Config, prompt: str) -> str:
     url = cfg.ai_base_url.rstrip("/") + "/chat/completions"
@@ -192,17 +384,332 @@ def _call(cfg: Config, prompt: str) -> str:
     return content.strip()
 
 
-# 股票代码在 AI 输出里恒为 名称(NNNNNN) 括号格式
+_JSON_RE = re.compile(r"\{.*\}", re.S)
+_CODE_RE = re.compile(r"\((\d{6})\)")
+
+
+def _parse_json(text: str) -> dict:
+    """从模型回复里抠 JSON（容忍 ```json 包裹与前后说明文字）。"""
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t)
+    t = re.sub(r"\s*```$", "", t)
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        m = _JSON_RE.search(t)
+        if not m:
+            raise
+        return json.loads(m.group(0))
+
+
+def _digest_chars(text: str) -> int:
+    return len(re.sub(r"\s+", "", text))
+
+
+def _schema(cfg: Config) -> str:
+    return (
+        "严格输出 JSON（不要 markdown 代码块、不要任何解释文字），字段如下：\n"
+        "{\n"
+        '  "verdict": "一句话：今天这张榜能不能用、最该注意什么（≤100字）",\n'
+        '  "good": "优质股的共同特征与代表个股的原因（≤200字，引用数字）",\n'
+        '  "warn": "有雷股的共同雷点、最该回避的和理由（≤200字，引用数字）",\n'
+        '  "top_program": [{"code":"6位代码","why":"为什么它配得上程序前十（≤120字）",'
+        '"edge":"它相对同期其他票独有的优势（≤60字）","risk":"最大风险（≤60字）",'
+        '"invalid":"作废条件：价格/财报口径（≤60字）"}],\n'
+        '  "top_ai": [{"code":"6位代码","why":"你为什么把它放进自己的前十（≤120字）",'
+        '"vs":"与程序排名的分歧点（≤60字）"}],\n'
+        '  "avoid": [{"code":"6位代码","why":"为什么今天不碰（≤80字）"}],\n'
+        '  "golden": [{"code":"6位代码","why":"三项条件各对应哪条数据（≤100字）"}],\n'
+        '  "trap": [{"code":"6位代码","why":"三条坏条件各对应哪条数据（≤100字）"}],\n'
+        '  "blindspots": "数据边界与必须人工核对的事（≤200字）"\n'
+        "}\n"
+        f"top_program 必须覆盖程序前十（不足 {cfg.ai_focus_n} 只时给全部），只允许用事实包里出现的 code；"
+        f"top_ai 最多 {cfg.ai_cand_n} 只，鼓励与程序前十不同（程序前十里已有的不要在 top_ai 重复）。"
+        "golden/trap 可为空数组。所有字段合计不超过 8000 字（建议 3000-5000 字），宁短勿长。"
+    )
+
+
+def _digest_prompt(meta: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
+    focus = program_focus(top, deep, cfg)
+    focus_s = "\n".join(f"{i}. {r['t'].get('name')}({r['code']}) 档={r['grade']}"
+                        for i, r in enumerate(focus, 1))
+    return (
+        "任务：为今天的 A 股多因子选股结果写一份交易备忘录。读这份备忘录的人自己会看表格，"
+        "所以你要给的是判断，不是复述数据。\n\n"
+        "【程序前十（按 档位 优质>一般>有雷、同档精调分降序，确定性排序）】\n"
+        f"{focus_s}\n\n"
+        + _RULES + "\n\n"
+        "【写法要求】\n"
+        "1. verdict 先回答：今天这张榜该不该动手、主要靠什么因子、最大的坑在哪。\n"
+        "2. good/warn 只写原因，档位只数与代表个股由程序在渲染时给出，你自己不要数数量。\n"
+        "3. top_program 逐只写：why 要说出它凭什么在榜上（因子贡献/财务或筹码的具体数字），"
+        "edge 写它相对同批票的独有优势，risk 写最大风险，invalid 写作可验证的作废条件"
+        "（跌破某价位/某财报口径恶化）。\n"
+        "4. top_ai 是你自己的前十：可以从程序十名以后挑，也可以从规则判『有雷』里挑你认为误判的"
+        "（必须用事实包数字说明为什么规则口径失效）。vs 写清与程序排序的分歧点。\n"
+        "5. avoid 只列今天真不能碰的（≤5 只）。\n"
+        "6. golden/trap 严格按固定判据逐条对数据，没有就空数组，不要硬凑。\n"
+        "7. blindspots 写清数据时效/覆盖/口径限制，以及哪些结论必须人工核对原始财报。\n"
+        "8. 禁止：编造数字、引用外部新闻、写『注意风险/值得关注/或将』这类空话、"
+        "重复表格里已有的价格罗列。\n\n"
+        + _schema(cfg) + "\n\n"
+        "【组合层与数据可信度（程序口径）】\n" + _context(meta, top, cfg) + "\n\n"
+        "【事实包（全榜，每只三行：概览 / 财务与利润质量 / 筹码技术因子）】\n"
+        + _facts(top, deep, cfg) + "\n\n" + _DATA_NOTE
+    )
+
+
+def _bad_codes(obj: dict, allow: dict[str, str]) -> list[str]:
+    """所有 code 必须在当日名单内（防编造代码）；返回违规描述。"""
+    bad: list[str] = []
+    for key in ("top_program", "top_ai", "avoid", "golden", "trap"):
+        for it in obj.get(key) or []:
+            if not isinstance(it, dict):
+                continue
+            c = str(it.get("code", "")).zfill(6)
+            if c not in allow:
+                bad.append(f"{key} 里的 {c} 不在今日候选名单")
+    for key in ("verdict", "good", "warn", "blindspots"):
+        for c in _CODE_RE.findall(str(obj.get(key) or "")):
+            if c not in allow:
+                bad.append(f"{key} 提到 {c} 但不在今日候选名单")
+    return bad
+
+
+def _render_digest(obj: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
+    """JSON → markdown。名称/价格/档位全部由程序填，AI 只提供文字。"""
+    dmap = {str(r.get("code", "")).zfill(6): r for r in deep}
+    tmap = {str(r.get("code", "")).zfill(6): r for r in top}
+    groups = grade_groups(top, deep, cfg)
+    n = {k: len(v) for k, v in groups.items()}
+
+    def nm(c: str) -> str:
+        c = str(c).zfill(6)
+        return f"{(tmap.get(c) or {}).get('name', '')}({c})"
+
+    def px(c: str) -> str:
+        cc = str(c).zfill(6)
+        t = tmap.get(cc) or {}
+        d = dmap.get(cc) or {}
+        g = grade_stock(_merge_row(t, d), cfg)
+        return f"现价{_num(t.get('price'))}｜{g}｜规则建议{d.get('rec', '—')}"
+
+    out = ["### AI 结论", _clip(obj.get("verdict"), 300), "",
+           f"- 优质 {n['优质']} 只 / 一般 {n['一般']} 只 / 有雷 {n['有雷']} 只（规则档位，可复现）",
+           f"- 优质：{_clip(obj.get('good'), 400)}",
+           f"- 有雷：{_clip(obj.get('warn'), 400)}"]
+
+    focus = {r["code"] for r in program_focus(top, deep, cfg)}
+    tp = [it for it in (obj.get("top_program") or []) if isinstance(it, dict)
+          and str(it.get("code", "")).zfill(6) in tmap]
+    if tp:
+        out += ["", f"### 程序 TOP{len(tp)} 解读"]
+        for i, it in enumerate(tp, 1):
+            c = str(it["code"]).zfill(6)
+            out.append(f"**{i}. {nm(c)}** {px(c)}")
+            if it.get("why"):
+                out.append(f"- 入选：{_clip(it['why'], 240)}")
+            if it.get("edge"):
+                out.append(f"- 独有：{_clip(it['edge'], 140)}")
+            if it.get("risk"):
+                out.append(f"- 风险：{_clip(it['risk'], 140)}")
+            if it.get("invalid"):
+                out.append(f"- 作废：{_clip(it['invalid'], 140)}")
+
+    ta = [it for it in (obj.get("top_ai") or []) if isinstance(it, dict)
+          and str(it.get("code", "")).zfill(6) in tmap
+          and str(it.get("code", "")).zfill(6) not in focus]
+    if ta:
+        out += ["", f"### AI 自选补充（{len(ta)} 只，与程序 TOP 不重合）"]
+        for it in ta[: int(cfg.ai_cand_n)]:
+            c = str(it["code"]).zfill(6)
+            line = f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 240)}"
+            if it.get("vs"):
+                line += f"（分歧：{_clip(it['vs'], 140)}）"
+            out.append(line)
+    elif obj.get("top_ai"):
+        out += ["", "### AI 自选补充", "- 今日 AI 前十与程序前十完全重合，无额外标的。"]
+
+    av = [it for it in (obj.get("avoid") or []) if isinstance(it, dict)
+          and str(it.get("code", "")).zfill(6) in tmap][:5]
+    if av:
+        out += ["", "### 今日回避"]
+        for it in av:
+            c = str(it["code"]).zfill(6)
+            out.append(f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 180)}")
+
+    gd = [it for it in (obj.get("golden") or []) if isinstance(it, dict)
+          and str(it.get("code", "")).zfill(6) in tmap][:5]
+    tr = [it for it in (obj.get("trap") or []) if isinstance(it, dict)
+          and str(it.get("code", "")).zfill(6) in tmap][:5]
+    if gd:
+        out += ["", "### 黄金坑（好基本面+好筹码+好周期）"]
+        for it in gd:
+            c = str(it["code"]).zfill(6)
+            out.append(f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 200)}")
+    if tr:
+        out += ["", "### 疑似价值陷阱（三条坏条件）"]
+        for it in tr:
+            c = str(it["code"]).zfill(6)
+            out.append(f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 200)}")
+
+    if obj.get("blindspots"):
+        out += ["", "### 数据边界", _clip(obj.get("blindspots"), 400)]
+    out.append("\n（AI 判断基于程序给出的事实包；档位与所有数字由程序计算，可自行核对原始财报。"
+               "仅供研究参考，不构成投资建议。）")
+    return "\n".join(out)
+
+
+def digest(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
+    """一次调用产出结构化 JSON，再渲染成交易备忘录（结论先行，≤AI_DIGEST_CHARS 字）。"""
+    allow = {str(t.get("code", "")).zfill(6): str(t.get("name", "")) for t in top}
+    prompt = _digest_prompt(meta, top, deep, cfg)
+    obj: dict = {}
+    problems: list[str] = []
+    for attempt in range(2):
+        text = _call(cfg, prompt if attempt == 0 else
+                     prompt + "\n\n【上一次输出不合规，请修正后重新输出完整 JSON】\n"
+                     + "；".join(problems[:8]))
+        try:
+            obj = _parse_json(text)
+        except Exception as e:
+            problems = [f"无法解析为 JSON（{type(e).__name__}）"]
+            print(f"[ai] JSON 解析失败（第{attempt + 1}次）：{e}", file=sys.stderr)
+            continue
+        problems = _bad_codes(obj, allow)
+        if problems:
+            print(f"[ai] 代码校验失败（第{attempt + 1}次）：{'；'.join(problems[:5])}", file=sys.stderr)
+            continue
+        break
+    if not obj:
+        raise RuntimeError("AI 未返回可解析的结构化解读"
+                           + (f"：{'；'.join(problems)}" if problems else ""))
+    if problems:
+        # 第二次仍不合规：剔除违规条目而不是丢弃整份解读
+        for key in ("top_program", "top_ai", "avoid", "golden", "trap"):
+            obj[key] = [it for it in (obj.get(key) or []) if isinstance(it, dict)
+                        and str(it.get("code", "")).zfill(6) in allow]
+    md = _render_digest(obj, top, deep, cfg)
+    # 字数上限（用户硬约束 8000）：超限再要求压缩一次，仍超则截断并标注
+    limit = int(getattr(cfg, "ai_digest_chars", 8000) or 8000)
+    if _digest_chars(md) > limit:
+        try:
+            short = _call(cfg, prompt + f"\n\n【上一次输出约 {_digest_chars(md)} 字，超过 {limit} 字上限，"
+                                        "请压缩到 5000 字以内重写：保留全部代码条目，删掉解释性长句，"
+                                        "每条 why 压到 60 字以内】")
+            obj2 = _parse_json(short)
+            if not _bad_codes(obj2, allow):
+                md2 = _render_digest(obj2, top, deep, cfg)
+                if _digest_chars(md2) < _digest_chars(md):
+                    md = md2
+        except Exception as e:
+            print(f"[ai] 压缩重写失败：{e}", file=sys.stderr)
+    if _digest_chars(md) > limit:
+        print(f"[ai] 解读 {_digest_chars(md)} 字超上限 {limit}，截断", file=sys.stderr)
+        md = md[: limit] + "\n\n（已按字数上限截断）"
+    print(f"[ai] 解读 {_digest_chars(md)} 字")
+    return md
+
+
+# ---------------- full 模式（旧三节，仅归档） ----------------
+
+def _deep_numbers(d: dict, cfg: Config) -> str:
+    """深度数字行：把徽章背后的原始数字喂给 AI（字段缺失显示 —，不硬凑）。"""
+    segs: list[str] = []
+
+    fs: list[str] = []
+    roe = _num(d.get("roe_recent"), "{:.0f}%")
+    if roe != "—":
+        s = f"ROE {roe}({_num(d.get('roe_n'), '{:.0f}')}/{_num(d.get('roe_years'), '{:.0f}')}年)"
+        cv = d.get("roe_cv")
+        if cv is not None and cv == cv and cv <= cfg.roe_cv_max:
+            s += "·稳定✓"
+        fs.append(s)
+    for label, key, fmt in (("净利", "np_yoy", "{:+.0f}%"), ("营收", "revenue_yoy", "{:+.0f}%"),
+                            ("毛利", "gross_margin", "{:.0f}%"), ("负债", "debt", "{:.0f}%"),
+                            ("现金/净利", "cash_ratio_w", "{:.2f}"),
+                            ("扣非同比", "deduct_yoy", "{:+.0f}%"),
+                            ("扣非/归母", "deduct_ratio", "{:.0%}"),
+                            ("投资+公允/归母", "invest_ratio", "{:+.0%}")):
+        v = _num(d.get(key), fmt)
+        if v != "—":
+            fs.append(f"{label} {v}")
+    if not any(x.startswith("现金/净利") for x in fs):
+        v = _num(d.get("cash_ratio"), "{:.2f}")
+        if v != "—":
+            fs.append(f"现金/净利 {v}")
+    for label, key, fmt in (("应收", "ar_ratio", "{:.0%}"), ("商誉", "goodwill_ratio", "{:.0%}")):
+        v = _num(d.get(key), fmt)
+        if v != "—":
+            fs.append(f"{label} {v}")
+    if fs:
+        segs.append("基本面: " + " ".join(fs))
+
+    cs: list[str] = []
+    if d.get("chip_ok"):
+        cs.append(f"获利盘{_num(d.get('profit'), '{:.0%}')}")
+        cs.append(f"价/成本线{_num(d.get('close_vs_cost'), '{:+.0%}')}")
+        cs.append(f"90%集中{_num(d.get('conc90'), '{:.0%}')}")
+        cs.append(f"量比{_num(d.get('vol_ratio'), '{:.2f}')}")
+        cs.append(f"主力成本{_num(d.get('main_cost'), '{:.2f}')}")
+    if cs:
+        segs.append("筹码: " + " ".join(cs))
+
+    fst = d.get("fund_state")
+    if fst and fst != "无":
+        s = f"大基金{fst}"
+        rc = d.get("ratio_change")
+        if rc is not None and rc == rc:
+            s += f"({rc:+.1f}pp)"
+        nm = d.get("names")
+        if nm:
+            s += "·" + ",".join(str(x) for x in nm[:2])
+        segs.append(s)
+
+    pat = [t for f, t in (("pattern_yearly", "回踩年线✓"), ("pattern_platform", "平台突破✓"))
+           if d.get(f)]
+    if pat:
+        segs.append("形态: " + " ".join(pat))
+
+    return " | ".join(segs)
+
+
+def _stock_lines(top: list[dict], deep: list[dict], cfg: Config, limit: int = 0) -> str:
+    """候选行文本（按 code 对齐 top/deep——二者顺序不可假设一致，zip 会错位）。"""
+    deep_by = {str(d.get("code", "")).zfill(6): d for d in deep}
+    pool = top[:limit] if limit and limit > 0 else top
+    lines: list[str] = []
+    for i, t in enumerate(pool, 1):
+        code = str(t.get("code", "")).zfill(6)
+        d = deep_by.get(code) or {}
+        name = d.get("name") or t.get("name", "")
+        score = t.get("score_adj", t.get("score", ""))
+        fc = t.get("floatcap")
+        fc_s = f"{fc / 1e8:.0f}亿" if isinstance(fc, (int, float)) and fc == fc else "—"
+        quick = (
+            f"{i}. {name}({code}) {t.get('industry', '')} 现价{_num(t.get('price'), '{:.2f}')} "
+            f"今{_num(t.get('pct'), '{:+.2f}%')} 60日{_num(t.get('ret_60'), '{:+.1f}%')} "
+            f"PE{_num(t.get('pe'), '{:.1f}')} PB{_num(t.get('pb'), '{:.2f}')} "
+            f"流通{fc_s} 换手{_num(t.get('turnover'), '{:.1f}%')} 综合分{score} | "
+            f"{d.get('rec', '—')} | 买入{_num(d.get('buy'), '{:.2f}')}/止损{_num(d.get('stop'), '{:.2f}')} | "
+            f"{d.get('badges', '—')}"
+        )
+        if i <= cfg.ai_deep_top and d:
+            deep_line = _deep_numbers(d, cfg)
+            lines.append(quick)
+            if deep_line:
+                lines.append(f"    · {deep_line}")
+        else:
+            lines.append(quick)
+    return "\n".join(lines)
+
+
 _DUP_CODE_RE = re.compile(r"\((\d{6})\)")
-# 分档段落标题：独立行，以 ###/【/⚠️💡📋🎯 开头，或含（N 只）
 _DUP_SEC_RE = re.compile(r"^(#{1,3}\s|【|⚠️|💡|📋|🎯|■|▶)|（\d+\s*只）")
 
 
 def _find_dup_codes(text: str) -> list[tuple[str, list[str]]]:
-    """检测同一代码是否出现在多个分档段落（互斥分档不允许跨段重复点名）。
-
-    段落按独立行标题切分；返回 [(代码, [所在段落标题...]), ...]。
-    """
+    """检测同一代码是否出现在多个分档段落（互斥分档不允许跨段重复点名）。"""
     sections: list[tuple[str, str]] = []
     cur_title, cur = "开头", []
     for ln in text.splitlines():
@@ -223,104 +730,6 @@ def _find_dup_codes(text: str) -> list[tuple[str, list[str]]]:
     return [(c, ts) for c, ts in loc.items() if len(ts) > 1]
 
 
-def _call_consistent(cfg: Config, prompt: str, view: str,
-                     groups: dict | None = None) -> str:
-    """调用并校验：①分档互斥（同代码不跨段）；②与规则档位一致（2026-12-09）。
-
-    违规时带纠正提示重试一次（两轮制：次数限制防模型反复横跳白烧 token）。
-    """
-    text = _call(cfg, prompt)
-    dups = _find_dup_codes(text)
-    bad = _verify_grades(text, groups) if groups else []
-    if not dups and not bad:
-        return text
-    parts = []
-    if dups:
-        parts.append("同一只股票放进了多个分档：" + "；".join(
-            f"{c}(同时出现在: {'/'.join(ts)})" for c, ts in dups))
-    if bad:
-        parts.append("档位与规则不符：" + "；".join(bad))
-    detail = "；".join(parts)
-    print(f"[ai] {view} 分档校验失败: {detail}，带纠正重试一次", file=sys.stderr)
-    fix = (f"检查发现你的输出违规：{detail}。"
-           "请修正：每只股票只能出现在一个分档里，且档位必须与给定的规则档位一致"
-           "（不得把'有雷'写成'优质'或跨档），删除重复点名，其余内容保持不变。"
-           "直接输出修正后的完整内容，不要解释。")
-    return _call(cfg, prompt + "\n\n" + fix)
-
-
-def _header(meta: dict) -> str:
-    return (f"股票池：{meta.get('universe','')}；因子权重（目标方差占比）："
-            f"{weights_label(meta)}；"
-            f"默认剔除板块：{meta.get('exclude_industry','无')}")
-
-
-# ---- 基本面档位规则（2026-12-09 修：档位判定收归规则，AI 只写理由） ----
-# 背景：旧实现让 LLM 分"优质/一般/有雷"，temperature=0.4 + 候选池相关 → 同一只票
-# 两次解读跨档（鸿富诚 榜一"优质"、榜二"一般"，数据没变）。档位是硬分类，规则可判，
-# 不该交给采样有随机性的模型；LLM 保留"给理由"的职责。
-
-
-def _fnum(x) -> float | None:
-    """宽松数值化：None/NaN/非数值 → None（供规则分档判空，不抛错）。"""
-    try:
-        v = float(x)
-        return None if v != v else v
-    except (TypeError, ValueError):
-        return None
-
-
-def grade_stock(row: dict) -> str:
-    """按深度/快照字段规则分档：优质 / 一般 / 有雷（跨 run 可复现）。
-
-    雷区优先，命中任一即"有雷"：
-      ROE<0 / 现金流(现金含量)<0 / 负债率>70% / 商誉>20% / 净利同比<-20%
-    优质需同时满足：
-      ROE 达标年数≥2（缺 roe_years 的速览行退而求其次：ROE≥15% 且 净利同比≥0）
-      + 现金流≥0.8（缺省不拦）+ 毛利≥25%（缺省不拦）
-      + 负债率≤60%（缺省不拦）+ 商誉<10%（缺省不拦）
-    其余：一般。
-    """
-    roe_years = _fnum(row.get("roe_years"))
-    roe = _fnum(row.get("roe"))
-    cash = _fnum(row.get("cash_ratio"))
-    debt = _fnum(row.get("debt"))
-    gw = _fnum(row.get("goodwill_ratio"))
-    gm = _fnum(row.get("gross_margin"))
-    npy = _fnum(row.get("np_yoy"))
-    if roe is not None and roe < 0:
-        return "有雷"
-    if cash is not None and cash < 0:
-        return "有雷"
-    if debt is not None and debt > 0.70:
-        return "有雷"
-    if gw is not None and gw > 0.20:
-        return "有雷"
-    if npy is not None and npy < -20:
-        return "有雷"
-    if roe_years is not None and roe_years >= 2:
-        ok = ((cash is None or cash >= 0.8) and (gm is None or gm >= 25)
-              and (debt is None or debt <= 0.6) and (gw is None or gw < 0.1))
-        return "优质" if ok else "一般"
-    if roe is not None and roe >= 15 and (npy is None or npy >= 0) and (gm is None or gm >= 25):
-        return "优质"
-    return "一般"
-
-
-def grade_groups(top: list[dict], deep: list[dict]) -> dict[str, list[tuple[str, str]]]:
-    """top/deep → {档位: [(名称, 代码), ...]}。深检行优先（数字最全）。"""
-    dmap: dict[str, dict] = {}
-    for r in deep:
-        c = str(r.get("code", "")).zfill(6)
-        dmap.setdefault(c, r)
-    groups = {"优质": [], "一般": [], "有雷": []}
-    for r in top:
-        c = str(r.get("code", "")).zfill(6)
-        name = str(r.get("name", ""))
-        groups[grade_stock(dmap.get(c, r))].append((name, c))
-    return groups
-
-
 def _grades_to_text(groups: dict[str, list[tuple[str, str]]]) -> str:
     return "\n".join(
         f"{k}（{len(v)}只）：" + "、".join(f"{n}({c})" for n, c in v)
@@ -328,11 +737,7 @@ def _grades_to_text(groups: dict[str, list[tuple[str, str]]]) -> str:
 
 
 def _verify_grades(text: str, groups: dict[str, list[tuple[str, str]]]) -> list[str]:
-    """核对 LLM 输出分档与规则档位是否一致：返回违规描述列表（空=合规）。
-
-    段落按独立行标题切（复用 _DUP_SEC_RE 的分段口径），按标题关键词归属档位。
-    速览行 LLM 可能不点名（规则允许漏点名，只查"点错名"）。
-    """
+    """核对 LLM 输出分档与规则档位是否一致：返回违规描述列表（空=合规）。"""
     want: dict[str, str] = {}
     for g, lst in groups.items():
         for name, c in lst:
@@ -359,9 +764,9 @@ def _verify_grades(text: str, groups: dict[str, list[tuple[str, str]]]) -> list[
                 hit = title
                 break
         if hit is None:
-            continue                      # 未点名 → 不追究
+            continue
         if not any(k in hit for k in ("优质", "一般", "有雷")):
-            continue                      # 非档位段（如"说明"）→ 不追究
+            continue
         if "优质" in hit and g == "优质":
             continue
         if "一般" in hit and g == "一般":
@@ -372,25 +777,55 @@ def _verify_grades(text: str, groups: dict[str, list[tuple[str, str]]]) -> list[
     return bad
 
 
+def _call_consistent(cfg: Config, prompt: str, view: str,
+                     groups: dict | None = None) -> str:
+    """调用并校验：①分档互斥（同代码不跨段）；②与规则档位一致。"""
+    text = _call(cfg, prompt)
+    dups = _find_dup_codes(text)
+    bad = _verify_grades(text, groups) if groups else []
+    if not dups and not bad:
+        return text
+    parts = []
+    if dups:
+        parts.append("同一只股票放进了多个分档：" + "；".join(
+            f"{c}(同时出现在: {'/'.join(ts)})" for c, ts in dups))
+    if bad:
+        parts.append("档位与规则不符：" + "；".join(bad))
+    detail = "；".join(parts)
+    print(f"[ai] {view} 分档校验失败: {detail}，带纠正重试一次", file=sys.stderr)
+    fix = (f"检查发现你的输出违规：{detail}。"
+           "请修正：每只股票只能出现在一个分档里，且档位必须与给定的规则档位一致"
+           "（不得把'有雷'写成'优质'或跨档），删除重复点名，其余内容保持不变。"
+           "直接输出修正后的完整内容，不要解释。")
+    return _call(cfg, prompt + "\n\n" + fix)
+
+
+def _header(meta: dict) -> str:
+    return (f"股票池：{meta.get('universe','')}；因子权重（目标方差占比）："
+            f"{weights_label(meta)}；"
+            f"默认剔除板块：{meta.get('exclude_industry','无')}")
+
+
 def single_pass(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
     prompt = (
         "基于以下量化选股输出，写一份 300-500 字的中文解读：按行业/质地归类；"
-        "指出信号最好与最需谨慎的标的及原因；结尾提醒这是模型信号需自行核对。"
-        f"候选前 {cfg.ai_deep_top} 只含完整深度数据（重点标的），其余为速览行。\n\n"
+        "指出信号最好与最需谨慎的标的及原因；结尾提醒这是模型信号需自行核对。\n\n"
+        + _RULES + "\n\n"
         + _header(meta) + "\n\n候选：\n" + _stock_lines(top, deep, cfg, cfg.ai_cover)
     )
     return _call(cfg, prompt)
 
 
 def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
-    """两轮决策：①基本面/技术筹码两份独立评估 ②交易员决策+风控终审。"""
+    """两轮决策：①基本面/技术筹码两份独立评估 ②交易员决策+风控终审。
+
+    AI_STYLE=full 时使用（归档用）；默认推送走 digest()。
+    """
     data = (_header(meta) + f"\n\n候选（前 {cfg.ai_deep_top} 只含完整深度数据与筹码/买点，"
             f"其余为速览；共 {len(top)} 只）：\n" + _stock_lines(top, deep, cfg, cfg.ai_cover)
             + "\n\n" + _DATA_NOTE)
 
-    # ---- 第一轮：两个独立视角 ----
-    # 基本面档位由规则判定（可复现），LLM 只写理由、不得改档位；违规则纠正重试。
-    groups = grade_groups(top, deep)
+    groups = grade_groups(top, deep, cfg)
     p_fund = (
         "【基本面分析师】档位已由规则判定（见下），你**必须沿用，不得改动档位**，"
         "只需为每只被点名的股票写一句理由（引用数据）。不要讨论买点。\n"
@@ -414,13 +849,13 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
         print(f"[ai] 技术筹码视角失败: {e}", file=sys.stderr)
         tech_view = f"（技术分析失败：{e}）"
 
-    # ---- 第二轮：交易员 + 风控终审 ----
     p_final = (
         "【交易员+风控终审】下面是两位分析师的独立评估。请：\n"
         f"1) 对两位观点有分歧的标的做出最终裁决（买入观察/回避），说明取舍；优先裁决前 {cfg.ai_deep_top} 只重点标的；\n"
         "2) 风控官单独挑出最危险的 2-3 只和理由（重点：主力获利盘过高、追高、现金流差、雷区）；\n"
         "3) 给出一个纪律清单（分批、止损、单票仓位上限）。\n"
         "注意“基本面好但股价跌了很多”可能是黄金坑也可能是价值陷阱，请分别说明判别条件。\n\n"
+        + _RULES + "\n\n"
         + data + "\n\n== 基本面分析师 ==\n" + fund_view + "\n\n== 技术·筹码分析师 ==\n" + tech_view)
     try:
         final = _call(cfg, p_final)
@@ -434,14 +869,14 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
 
 
 def ai_interpret(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
-    if not cfg.ai_api_key:
+    if not cfg.ai_api_key or not top:
         return ""
     try:
-        if cfg.ai_multi_role:
+        if str(getattr(cfg, "ai_style", "digest")).lower() == "full":
             return multi_role(cfg, top, deep, meta)
-        return single_pass(cfg, top, deep, meta)
+        return digest(cfg, top, deep, meta)
     except Exception as e:
-        return f"（AI 解读失败：{e}））".replace("））", "）")
+        return f"（AI 解读失败：{e}）"
 
 
 def write_ai_report(cfg: Config, text: str) -> str:

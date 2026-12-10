@@ -284,12 +284,12 @@ def _split_text(text: str, budget: int) -> list[str]:
 
 
 def build_ai_card(text: str, idx: int = 1, total: int = 1) -> list:
-    """AI 解读卡片的 elements（飞书 markdown 组件：标题/粗体/列表都支持）。"""
-    head = "**AI 解读**" + (f"（{idx}/{total}）" if total > 1 else "")
+    """AI 判断卡片的 elements（飞书 markdown 组件：标题/粗体/列表都支持）。"""
+    head = "**AI 判断**（程序给事实 · AI 给判断）" + (f"　{idx}/{total}" if total > 1 else "")
     return [
         {"tag": "markdown", "content": head + "\n" + (text or "").strip()},
         {"tag": "note", "elements": [{"tag": "plain_text",
-                                      "content": "AI 生成内容，仅供研究参考，不构成投资建议。"}]},
+                                      "content": "档位与数字由程序计算，判断由 AI 生成，仅供研究参考，不构成投资建议。"}]},
     ]
 
 
@@ -361,7 +361,7 @@ def push_ai_cards(webhook: str, text: str) -> int:
         if sent:
             time.sleep(CARD_GAP_SECONDS)
         idx = f"（{i}/{total}）" if total > 1 else ""
-        ok, data = _post_card(webhook, "A股多因子选股 · AI 解读" + idx,
+        ok, data = _post_card(webhook, "A股多因子选股 · AI 判断" + idx,
                               build_ai_card(ch, i, total), "turquoise")
         if ok:
             sent += 1
