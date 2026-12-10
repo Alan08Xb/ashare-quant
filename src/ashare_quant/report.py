@@ -90,6 +90,40 @@ def _cell(v) -> str:
     return str(v)
 
 
+_ATTR_NAMES = {"f_value": "价值", "f_quality": "质量", "f_momentum": "动量",
+               "f_lowvol": "低波", "f_margin": "两融", "f_holder": "户数"}
+
+
+def _attr_line(meta: dict) -> str:
+    """实测方差占比 vs 目标（标定纪律展示；只列进打分的因子）。"""
+    va = meta.get("var_attr") or {}
+    tgt = meta.get("target") or {}
+    parts = []
+    for k, v in va.items():
+        if k not in _ATTR_NAMES:
+            continue
+        t = tgt.get(k)
+        seg = f"{_ATTR_NAMES[k]}{float(v) * 100:.0f}%"
+        if isinstance(t, (int, float)) and t > 0:
+            seg += f"/目标{float(t) * 100:.0f}%"
+        parts.append(seg)
+    return "·".join(parts)
+
+
+def _data_quality_warn(meta: dict) -> str:
+    """数据完整度提示：K线覆盖不足 / 标定偏离（报告红条用）。"""
+    msgs = []
+    cov = meta.get("kline_coverage")
+    if isinstance(cov, (int, float)) and cov < 0.9:
+        msgs.append(f"K 线覆盖 {float(cov) * 100:.0f}%（<90%）：turnover20/ret_120 缺失部分按中性处理，"
+                    f"流动性约束与动量因子不完整")
+    warn = meta.get("var_attr_warn") or []
+    if warn:
+        names = "、".join(_ATTR_NAMES.get(k, k) for k in warn)
+        msgs.append(f"因子标定偏离目标（>1.5× 或 <0.5×）：{names}，见下方实测方差占比")
+    return "；".join(msgs)
+
+
 def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFrame | None = None) -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     bt = backtest or {}
@@ -101,9 +135,14 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         f"> **0-100 分为榜内相对强度**（第一名恒 100，非绝对质量分；已按 ±2.5σ 截尾）  ",
         f"> **数据快照**：{meta.get('data_time','—')}（盘中每次跑榜会刷新，与上一榜的数字可能不同）  ",
         f"> **市值中性化**：{'开' if meta.get('size_neutral') else '关'} · **行业上限**："
-        f"{meta.get('industry_cap') or 0:.0%}）",
+        f"{meta.get('industry_cap') or 0:.0%}  ",
+        f"> **财务数据截至**：{meta.get('report_period', '—')}"
+        f"（披露 {meta.get('notice_date_max', '—')}）"
+        + (f" · **实测方差占比**：{_attr_line(meta)}" if _attr_line(meta) else ""),
         "",
     ]
+    if _data_quality_warn(meta):
+        lines += [f"> ⚠️ {_data_quality_warn(meta)}", ""]
     if meta.get("degraded"):
         lines += [
             "> ⚠️ **今日东财接口异常，数据已降级（新浪源）**：行业/动量等字段缺失，",
@@ -369,6 +408,9 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
   <span>市值中性化：{'开' if meta.get('size_neutral') else '关'}</span>
   <span>权重（目标方差占比）：{weights_label(meta)}</span>
   <span>行业上限：{meta.get('industry_cap') or 0:.0%}</span>
+  <span>财务数据截至：{meta.get('report_period','—')}（披露 {meta.get('notice_date_max','—')}）</span>
+  {f'<span>实测方差占比：{_attr_line(meta)}</span>' if _attr_line(meta) else ''}
+  {'<div class="warn">⚠️ ' + _data_quality_warn(meta) + '</div>' if _data_quality_warn(meta) else ''}
   {'<div class="warn">⚠️ 今日东财接口异常，数据已降级（新浪源）：行业/动量等字段缺失，综合分不具可比性，深度校验可能缺失，仅供参考。</div>' if meta.get('degraded') else ''}
 </div>
 {bt_html}

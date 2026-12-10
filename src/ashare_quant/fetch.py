@@ -71,7 +71,8 @@ FIELD_MAP = {
 def _get_json(url: str, params: dict, retries: int = 4,
               alt_url: str | None = None,
               alt_urls: list[str] | None = None,
-              deadline: float | None = None) -> dict[str, Any]:
+              deadline: float | None = None,
+              headers: dict | None = None) -> dict[str, Any]:
     """带退避重试的 GET，可轮流在多个镜像主机上重试。
 
     这台 NAS 的外连 TCP 会被间歇性重置（RemoteDisconnected），且**按主机名
@@ -90,7 +91,7 @@ def _get_json(url: str, params: dict, retries: int = 4,
         base = candidates[i % len(candidates)]
         try:
             r = requests.get(base, params=params,
-                             headers={"User-Agent": UA}, timeout=20)
+                             headers=headers or {"User-Agent": UA}, timeout=20)
             r.raise_for_status()
             return r.json()
         except requests.exceptions.HTTPError as e:
@@ -391,43 +392,49 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
     """
     import concurrent.futures as cf
     out: dict[str, dict] = {}
+
+    def _parse(k: pd.DataFrame | None) -> dict | None:
+        """单只 K 线 → {close, turnover20, turnover5, amt20, absr20}；坏数据返回 None。"""
+        try:
+            if k is None or k.empty or "close" not in k.columns:
+                return None
+            close = pd.to_numeric(k["close"], errors="coerce")
+            close.index = pd.to_datetime(k["date"], errors="coerce")
+            close = close.dropna()
+            kf = pd.to_numeric(k.get("turnover"), errors="coerce").dropna()
+            rec: dict = {"close": close.sort_index()}
+            # 换手率 20 日均值（流动性约束）+ 5 日均值（热度信号）；≥5 根才算
+            if len(kf) >= 5:
+                rec["turnover20"] = float(kf.tail(window).mean())
+                rec["turnover5"] = float(kf.tail(5).mean())
+            # 20 日均成交额（元）：结构化流动性口径，权威门槛用（min_amount）。
+            # 盘中 K 线最后一根是"今日部分成交"，计入会系统性低估 → 剔除当日 bar；
+            # 新股历史不足 5 根不给值（下游视为未知→保留，不用盘中速率猜）。
+            amt = pd.to_numeric(k.get("amount"), errors="coerce")
+            if amt is not None and amt.notna().sum() >= 5:
+                days = pd.to_datetime(k["date"], errors="coerce").dt.date
+                today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+                hist = amt[amt.notna().values & (days < today).values]
+                if len(hist) >= 5:
+                    rec["amt20"] = float(hist.tail(window).mean())
+            # 20 日日均|日收益|（%）：暴涨暴跌剔除（InStock 低ATR成长口径）
+            r = close.pct_change().dropna().abs() * 100.0
+            if len(r) >= 10:
+                rec["absr20"] = float(r.tail(window).mean())
+            return rec
+        except Exception:
+            return None
+
     ex = cf.ThreadPoolExecutor(max_workers=concurrency)
+    t0 = time.time()
     try:
         fut = {ex.submit(fetch_kline, c, beg, end): c for c in codes}
-        t0 = time.time()
         remaining = (deadline - (time.time() - t0)) if deadline is not None else None
         for f in cf.as_completed(fut, timeout=remaining):
             c = fut[f]
-            try:
-                k = f.result()
-                if k.empty or "close" not in k.columns:
-                    continue
-                close = pd.to_numeric(k["close"], errors="coerce")
-                close.index = pd.to_datetime(k["date"], errors="coerce")
-                close = close.dropna()
-                kf = pd.to_numeric(k.get("turnover"), errors="coerce").dropna()
-                rec: dict = {"close": close.sort_index()}
-                # 换手率 20 日均值（流动性约束）+ 5 日均值（热度信号）；≥5 根才算
-                if len(kf) >= 5:
-                    rec["turnover20"] = float(kf.tail(window).mean())
-                    rec["turnover5"] = float(kf.tail(5).mean())
-                # 20 日均成交额（元）：结构化流动性口径，权威门槛用（min_amount）。
-                # 盘中 K 线最后一根是"今日部分成交"，计入会系统性低估 → 剔除当日 bar；
-                # 新股历史不足 5 根不给值（下游视为未知→保留，不用盘中速率猜）。
-                amt = pd.to_numeric(k.get("amount"), errors="coerce")
-                if amt is not None and amt.notna().sum() >= 5:
-                    days = pd.to_datetime(k["date"], errors="coerce").dt.date
-                    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
-                    hist = amt[amt.notna().values & (days < today).values]
-                    if len(hist) >= 5:
-                        rec["amt20"] = float(hist.tail(window).mean())
-                # 20 日日均|日收益|（%）：暴涨暴跌剔除（InStock 低ATR成长口径）
-                r = close.pct_change().dropna().abs() * 100.0
-                if len(r) >= 10:
-                    rec["absr20"] = float(r.tail(window).mean())
+            rec = _parse(f.result() if not f.exception() else None)
+            if rec:
                 out[c] = rec
-            except Exception:
-                pass
             if deadline is not None and (time.time() - t0) > deadline:
                 print(f"[kline] 已达 {deadline:.0f}s 整体熔断，覆盖 {len(out)}/{len(codes)} 只，"
                       f"其余走缺失中性…", file=sys.stderr)
@@ -435,7 +442,39 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
     except cf.TimeoutError:
         print(f"[kline] 熔断，覆盖 {len(out)}/{len(codes)} 只…", file=sys.stderr)
     finally:
+        # 取消排队中未启动的任务；in-flight 的在进程退出时由 Python 兜底 join
         ex.shutdown(wait=False, cancel_futures=True)
+    # 补一轮（2026-12 附加①）：主循环跑完（或整体熔断）后，对缺失的票再抓一次。
+    # 东财连接重置按主机分别发生，第二轮换个时间点常能补上；12-10 实测单轮覆盖 72%→89%，
+    # 28% 的票 turnover20/ret_120 缺失会让流动性约束与 12-1 动量静默失效。
+    # 补抓有独立预算（不要求主循环还有剩余时间）——熔断往往正是因为有票卡住，
+    # 若只在"还有余量"时才补，恰恰是覆盖率最低的时候补不上。
+    missing = [c for c in codes if c not in out]
+    for rnd in (1, 2):
+        if not missing:
+            break
+        retry_budget = max(150.0, (deadline or 0) * 0.6)
+        print(f"[kline] 补抓第 {rnd} 轮：缺口 {len(missing)} 只（预算 {retry_budget:.0f}s）…",
+              file=sys.stderr)
+        ex2 = cf.ThreadPoolExecutor(max_workers=max(4, int(concurrency * 0.8)))
+        try:
+            fut2 = {ex2.submit(fetch_kline, c, beg, end): c for c in missing}
+            for f in cf.as_completed(fut2, timeout=retry_budget):
+                try:
+                    rec = _parse(f.result())
+                except Exception:
+                    rec = None
+                if rec:
+                    out[fut2[f]] = rec
+        except cf.TimeoutError:
+            pass
+        finally:
+            ex2.shutdown(wait=False, cancel_futures=True)
+        still = [c for c in missing if c not in out]
+        print(f"[kline] 补抓第 {rnd} 轮后覆盖 {len(out)}/{len(codes)} 只", file=sys.stderr)
+        if len(still) >= len(missing):   # 一轮没补上任何票 → 源在挂，别再耗
+            break
+        missing = still
     return out
 
 

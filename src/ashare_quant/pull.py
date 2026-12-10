@@ -21,10 +21,11 @@ import pandas as pd
 from . import dailydb
 from .backtest import run_backtest
 from .config import Config
-from .factors import (add_momentum_columns, annualized_vol, compute_factors,
-                      weight_fingerprint)
+from .factors import (add_momentum_columns, annualized_vol, attribution_block,
+                      compute_factors, weight_fingerprint)
 from .fetch import fetch_pool_kline_stats, fetch_snapshot
 from . import history
+from . import staticdb
 from .staticdb import save_static
 from .universe import clean_universe, industry_stats
 from . import core
@@ -160,6 +161,19 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
 
     # 5) 打分（全市场一阶段因子表，归档回测口径）
+    # 资金面/筹码面慢变列先回填（报告期/股东户数/两融 20 日变化），再做清洗打分，
+    # 让 f_holder/f_margin 与 report_date 一并进存档（因子默认 0 权重，供 IC 验证）。
+    aux: dict = {}
+    try:
+        from . import flows
+        aux = flows.refresh_aux(cfg)
+        for k, v in (("report_dates", "财报报告期"), ("holders", "股东户数"),
+                     ("margin_chg20", "两融变化")):
+            if aux.get(k):
+                print(f"      辅助因子里程碑：{v} {len(aux[k])} 只")
+        uni = staticdb.merge_aux(uni, aux)
+    except Exception as e:
+        print(f"      !! 辅助因子合并失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
     first_pass = compute_factors(uni, cfg, vol_map)
     cand = first_pass.sort_values("rank").head(max(cfg.top_n, cfg.deep_top))
 
@@ -180,7 +194,9 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     # 面板必须用**清洗前**的 raw snap（含 ST/次新/低成交额股），前向收益从面板取才没有
     # 幸存者偏差。wfp=权重指纹，权重变更后回测样本可按指纹分段。
     wfp = weight_fingerprint(cfg)
-    hp = history.save_all(cfg, day, first_pass, deep_disp, snap, wfp)
+    # 深检全量存档（附加②）：51-100 名也进 deep_<day>.csv，deepbt 才能检验加成换血能力
+    deep_arch = core.deep_archive_frame(cand, deep)
+    hp = history.save_all(cfg, day, first_pass, deep_arch, snap, wfp)
     print(f"      历史归档：{len(hp)} 个文件（快照/深检/价格面板，wfp={wfp}）")
 
     # 8) 回测（在 NAS 侧用本地积累的 history 计算）
@@ -198,10 +214,32 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         "size_neutral": cfg.size_neutral, "topn": cfg.top_n,
         "industry_cap": cfg.industry_cap_ratio,
         "vol_days": cfg.vol_days, "fund_bonus_new": cfg.fund_bonus_new,
+        "w_margin": cfg.w_margin, "w_holder": cfg.w_holder,
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
         "wfp": wfp,
         "degraded": False,
     }
+    # 标定纪律（实测方差占比/因子相关/偏离告警）+ 数据完整度（K线覆盖/财报期）
+    try:
+        meta.update(attribution_block(first_pass, cfg))
+    except Exception:
+        pass
+    meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    if cov_turn < 0.9 * len(uni):
+        print(f"!! K线覆盖率 {meta['kline_coverage']:.0%} < 90%："
+              f"turnover20/ret_120 缺失部分按中性处理，流动性约束与动量因子不完整",
+              file=sys.stderr)
+    try:
+        rd = pd.to_datetime(uni.get("report_date"), errors="coerce").dropna()
+        if len(rd):
+            latest = rd.max()
+            meta["report_period"] = f"{latest.year}Q{(latest.month - 1) // 3 + 1}"
+            meta["report_date"] = latest.strftime("%Y-%m-%d")
+        nd = pd.to_datetime(uni.get("notice_date"), errors="coerce").dropna()
+        if len(nd):
+            meta["notice_date_max"] = nd.max().strftime("%Y-%m-%d")
+    except Exception:
+        pass
 
     # 10) 全部落盘 + manifest=success；仓库瘦身：只保留当日 dailydb
     dailydb.save_day(cfg, day, snapshot=first_pass, top=top,

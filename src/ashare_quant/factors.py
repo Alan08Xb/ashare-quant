@@ -22,8 +22,11 @@ import pandas as pd
 
 from .config import Config
 
-# 五个可加权因子列（merge_lowrisk=False 时低波/低换手各自成一个槽位）
-FACTOR_COLS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity")
+# 可加权因子列（merge_lowrisk=False 时低波/低换手各自成一个槽位）
+# f_margin（融资余额变化）/ f_holder（股东户数环比）2026-12 起进因子表但默认 0
+# 权重：先攒单因子 IC 再给权，避免拍脑袋加权污染现有四因子体系。
+FACTOR_COLS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity",
+               "f_margin", "f_holder")
 
 
 def annualized_vol(close: pd.Series, days: int = 60, annualize: float = 252.0) -> float:
@@ -205,6 +208,9 @@ def factor_targets(cfg: Config | None = None) -> dict[str, float]:
     cfg = cfg or Config()
     t = {"f_value": float(cfg.w_value), "f_quality": float(cfg.w_quality),
          "f_momentum": float(cfg.w_momentum)}
+    # 资金面/筹码面（默认 0）：只在给了非零权重后才进目标占比，不影响现有标定
+    t["f_margin"] = float(getattr(cfg, "w_margin", 0.0))
+    t["f_holder"] = float(getattr(cfg, "w_holder", 0.0))
     if getattr(cfg, "merge_lowrisk", True):
         t["f_lowrisk"] = float(cfg.w_lowvol) + float(cfg.w_liquidity)
     else:
@@ -227,8 +233,13 @@ def score_exposure(cfg: Config | None = None) -> dict[str, float]:
 
 
 def weight_fingerprint(cfg: Config | None = None) -> str:
-    """权重指纹：写进快照存档，权重变更后回测样本可分段（不同体系的 score 不混算）。"""
-    parts = [f"{k}={v:.4f}" for k, v in sorted(factor_targets(cfg or Config()).items())]
+    """权重指纹：写进快照存档，权重变更后回测样本可分段（不同体系的 score 不混算）。
+
+    只对「传统五因子槽位」取指纹（含 0 权重槽位），新加的 f_margin/f_holder 在
+    0 权重时不参与——否则新增零权重因子会让历史产物的 wfp 全部失配，版本守卫误报。
+    """
+    parts = [f"{k}={v:.4f}" for k, v in sorted(factor_targets(cfg or Config()).items())
+             if k not in ("f_margin", "f_holder") or v > 0]
     return hashlib.md5("|".join(parts).encode("utf-8")).hexdigest()[:8]
 
 
@@ -354,6 +365,23 @@ def _raw_liquidity(df: pd.DataFrame) -> pd.Series:
         if v.notna().any():
             return -v
     return pd.Series(np.nan, index=df.index, dtype=float)
+
+
+def _raw_margin(df: pd.DataFrame) -> pd.Series:
+    """融资余额变化原始值（正 = 杠杆资金流入）：margin_chg20 已是 20 日变化率。
+
+    两融仅覆盖标的证券（~4300 只），非标的不参与（NaN → 中性）。冷启动前 20 个
+    交易日 margin_hist 不足 → 整列为空 → 归 0 中性，不虚增分数。
+    """
+    return _num_col(df, "margin_chg20")
+
+
+def _raw_holder(df: pd.DataFrame) -> pd.Series:
+    """股东户数环比原始值（取负，越高越好）：户数减少 = 筹码集中 = 加分。
+
+    东财 HOLDER_NUM_RATIO 为较上期变动（%），季频慢变；缺失归 0 中性。
+    """
+    return -_num_col(df, "holder_chg")
 
 
 def apply_liquidity_filter(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
@@ -510,6 +538,9 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
     d["f_momentum"] = standardize(d, _raw_momentum(d, cfg), cfg)
     d["f_lowvol"] = standardize(d, _raw_lowvol(d, vol_map), cfg)
     d["f_liquidity"] = standardize(d, _raw_liquidity(d), cfg)
+    # 资金面/筹码面因子（默认权重 0）：照常计算存档，供 per_factor_ic 攒 IC 验证
+    d["f_margin"] = standardize(d, _raw_margin(d), cfg)
+    d["f_holder"] = standardize(d, _raw_holder(d), cfg)
     # 低波+低换手合并为"低关注度"槽位（仅当 merge_lowrisk=True 的旧口径 A/B 时启用；
     # 2026-12 起默认关闭，换手率退出打分）。各自已单位化，等权合并后再单位化。
     if getattr(cfg, "merge_lowrisk", False):
@@ -532,3 +563,31 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
     d["score"] = zscore(raw)
     d["rank"] = d["score"].rank(ascending=False, method="first")
     return d
+
+
+def attribution_block(df: pd.DataFrame, cfg: Config | None = None) -> dict:
+    """标定纪律数据块（写进 meta.json / backtest.json）：
+
+    var_attr   = 实测方差占比（w·cov(f,score)/var）
+    target     = 目标方差占比
+    factor_corr= 因子两两 Spearman 相关（识别隐性重复计分）
+    var_attr_warn = 实测/目标 超出 [0.5, 1.5] 的因子（偏离标定）
+    """
+    cfg = cfg or Config()
+    tgt = factor_targets(cfg)
+    va = variance_attribution(df, cfg)
+    fc = factor_corr(df)
+    warn = [k for k, v in va.items()
+            if tgt.get(k, 0) > 0 and (v > 1.5 * tgt[k] or v < 0.5 * tgt[k])]
+    pairs: dict[str, float] = {}
+    if not fc.empty:
+        cols = list(fc.columns)
+        for i in range(len(cols)):
+            for j in range(i + 1, len(cols)):
+                v = fc.iloc[i, j]
+                if pd.notna(v):
+                    pairs[f"{cols[i]}|{cols[j]}"] = round(float(v), 3)
+    return {"var_attr": {k: round(float(v), 4) for k, v in va.items() if pd.notna(v)},
+            "target": {k: round(float(v), 4) for k, v in tgt.items()},
+            "factor_corr": pairs,
+            "var_attr_warn": warn}

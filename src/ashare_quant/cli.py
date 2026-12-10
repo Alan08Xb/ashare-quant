@@ -22,20 +22,21 @@ import pandas as pd
 from .ai import ai_interpret, save_json_field, write_ai_report
 from .backtest import run_backtest
 from .config import Config
-from .core import apply_deep_adj, deep_with_retry
+from .core import apply_deep_adj, deep_archive_frame, deep_with_retry
 from . import dailydb
 from . import pull
 from .deep import deep_check
 from .deep_bs import deep_check_from_baostock
-from .factors import (add_momentum_columns, annualized_vol, compute_factors,
-                      factor_targets, variance_attribution, weight_fingerprint)
+from .factors import (add_momentum_columns, annualized_vol, attribution_block,
+                      compute_factors, factor_targets, variance_attribution,
+                      weight_fingerprint)
 from .feishu import push_latest
 from .fetch import (fetch_kline, fetch_kline_close, fetch_market_snapshot,
                     fetch_pool_kline_stats)
 from . import history
 from .history import list_available_days, load_deep_history, load_history
 from .report import write_reports
-from .staticdb import load_static, merge_static, save_static
+from .staticdb import load_static, merge_aux, merge_static, save_static
 from .universe import clean_universe, industry_stats, listing_days
 
 
@@ -143,6 +144,18 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         lambda c: stats.get(c, {}).get("amt20"))
     cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
+
+    # 资金面/筹码面慢变列（只读静态库，零网络）：报告期/股东户数/两融变化。
+    try:
+        from . import flows
+        aux = flows.load_aux_cached(cfg)
+        if any(aux.values()):
+            uni = merge_aux(uni, aux)
+            print(f"      已回填辅助因子（报告期 {len(aux.get('report_dates') or {})} / "
+                  f"股东户数 {len(aux.get('holders') or {})} / "
+                  f"两融变化 {len(aux.get('margin_chg20') or {})} 只）", file=sys.stderr)
+    except Exception as e:
+        print(f"      !! 辅助因子回填失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
 
     # 新浪源若已回填静态库(行业/ROE/毛利/净利/上市日)，quality 与 industry_bonus 已生效，
     # 走和东财一样的单遍打分，不再两段式(那段只为补缺失基本面)。仅当新浪源且静态库也为空
@@ -284,7 +297,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     # （**清洗前** raw snap，回测前向收益从面板取、修幸存者偏差）。
     # wfp=权重指纹：权重变更后回测样本可按指纹分段，不同体系的 score 不混算。
     wfp = weight_fingerprint(cfg)
-    hp = history.save_all(cfg, day, first_pass, deep_disp, snap, wfp)
+    hp = history.save_all(cfg, day, first_pass, deep_archive_frame(cand, deep), snap, wfp)
     print(f"[5/6] 回测 + 归档（{len(hp)} 个历史文件，wfp={wfp}）...")
     bt = run_backtest(cfg)
     meta = {
@@ -298,11 +311,29 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         "size_neutral": cfg.size_neutral, "topn": cfg.top_n,
         "industry_cap": cfg.industry_cap_ratio,
         "vol_days": cfg.vol_days, "fund_bonus_new": cfg.fund_bonus_new,
+        "w_margin": cfg.w_margin, "w_holder": cfg.w_holder,
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
         "wfp": wfp,
         # 数据降级提示：东财接口故障时 source=sina 且关键字段缺失，分数不具可比性
         "degraded": source != "eastmoney",
     }
+    # 标定纪律 + 数据完整度（与 pull 主链路同口径，报告头可读）
+    try:
+        meta.update(attribution_block(first_pass, cfg))
+    except Exception:
+        pass
+    meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    try:
+        rd = pd.to_datetime(uni.get("report_date"), errors="coerce").dropna()
+        if len(rd):
+            latest = rd.max()
+            meta["report_period"] = f"{latest.year}Q{(latest.month - 1) // 3 + 1}"
+            meta["report_date"] = latest.strftime("%Y-%m-%d")
+        nd = pd.to_datetime(uni.get("notice_date"), errors="coerce").dropna()
+        if len(nd):
+            meta["notice_date_max"] = nd.max().strftime("%Y-%m-%d")
+    except Exception:
+        pass
     ai_text = ""
     if cfg.ai_api_key:
         print("[6/6] AI 解读...")

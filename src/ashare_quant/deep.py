@@ -389,7 +389,9 @@ def fund_holding(code: str, cfg: Config) -> dict:
     字段缺失(降级源)时环比归 0 → 退化为持平持有，绝不崩 run。
     """
     out = {"ok": False, "new": False, "rising": False, "hold": False, "falling": False,
-           "names": [], "ratio_sum": 0.0, "ratio_change": 0.0, "bonus": 0.0}
+           "names": [], "ratio_sum": 0.0, "ratio_change": 0.0, "bonus": 0.0,
+           # 北向代理（香港中央结算持股环比，季度披露；2024-08 起无日频个股数据）
+           "hkcc_ratio": 0.0, "hkcc_change": 0.0, "hkcc_bonus": 0.0}
     try:
         h = fetch_top_holders(code, size=max(2 * cfg.fund_top_n, 30))
         if h.empty or "END_DATE" not in h.columns or "HOLDER_NAME" not in h.columns:
@@ -434,6 +436,26 @@ def fund_holding(code: str, cfg: Config) -> dict:
                     "falling": bool(falling), "names": names,
                     "ratio_sum": round(ratio_sum, 2), "ratio_change": round(ratio_change, 2),
                     "bonus": bonus})
+        # 北向代理：前 fund_top_n 大股东里的「香港中央结算」持股比例环比。
+        # 2024-08-19 起交易所不再日频披露北向个股持股，只能做季度慢变信号；
+        # 与 fund_bonus 分开算，由 _deep_one 相加进深检层。
+        try:
+            hk = cur[cur["HOLDER_NAME"].astype(str).apply(
+                lambda n: any(kw in n for kw in cfg.hkcc_keywords))]
+            if not hk.empty:
+                hr = pd.to_numeric(hk.get("HOLD_NUM_RATIO"), errors="coerce")
+                hc = pd.to_numeric(hk.get("CHANGE_RATIO"), errors="coerce")
+                hkcc_change = float(hc.fillna(0.0).sum()) if hc is not None else 0.0
+                hkcc_bonus = 0.0
+                if hkcc_change > float(cfg.hkcc_thresh):
+                    hkcc_bonus = float(cfg.hkcc_bonus_up)
+                elif hkcc_change < -float(cfg.hkcc_thresh):
+                    hkcc_bonus = float(cfg.hkcc_bonus_down)
+                out.update({"hkcc_ratio": round(float(hr.fillna(0.0).sum()), 2) if hr is not None else 0.0,
+                            "hkcc_change": round(hkcc_change, 2),
+                            "hkcc_bonus": hkcc_bonus})
+        except Exception:
+            pass
         return out
     except Exception:
         return out
@@ -661,7 +683,8 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
                         d[kk] = vv              # roe_n, roe_years, cash_ratio, gross_margin, debt, np_yoy, goodwill_ratio, ...
             d["fund_ok"] = fund.get("ok", False)
             d["pledge"] = pl
-            d["fund_bonus"] = fh.get("bonus", 0.0)
+            d["fund_bonus"] = fh.get("bonus", 0.0) + fh.get("hkcc_bonus", 0.0)
+            d["hkcc_change"] = fh.get("hkcc_change", 0.0)
             if fh.get("falling"):
                 d["fund_state"] = "减持"
             elif fh.get("new"):
@@ -691,6 +714,11 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
                 badges.insert(0, "大基金增持✓")
             elif fh.get("hold"):
                 badges.insert(0, "大基金持有")
+            # 北向（香港中央结算）季度持股环比：单独一行徽章，与国内大基金分开看
+            if fh.get("hkcc_change", 0.0) > float(cfg.hkcc_thresh):
+                badges.insert(0, "北向增持✓")
+            elif fh.get("hkcc_change", 0.0) < -float(cfg.hkcc_thresh):
+                badges.insert(0, "北向减持⚠")
             if chip_tag(d["chip_adj"], cfg) == "贴成本":
                 badges.append("贴近成本·主力浮盈小✓")
             elif d["chip_adj"] < 0:

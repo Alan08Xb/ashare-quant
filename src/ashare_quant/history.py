@@ -25,7 +25,10 @@ SNAPSHOT_COLS = [
     "gross_margin", "np_yoy", "revenue_yoy", "debt", "net_profit",
     "ret_120", "ret_20", "turnover20", "turnover5", "absr20", "heat_adj",
     "oneoff_profit", "amt20",
+    # point-in-time 财务口径 + 资金面/筹码面慢变因子输入（2026-12 三件套）
+    "report_date", "notice_date", "holder_num", "holder_chg", "margin_chg20",
     "f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity", "f_lowrisk",
+    "f_margin", "f_holder",
     "f_industry", "score", "rank", "wfp",
 ]
 
@@ -88,7 +91,8 @@ def save_price_panel(snap: pd.DataFrame, cfg: Config, day: str) -> str:
     if snap is None or snap.empty or "code" not in snap.columns or "price" not in snap.columns:
         return ""
     os.makedirs(cfg.history_dir, exist_ok=True)
-    cols = ["code", "price"] + (["amount"] if "amount" in snap.columns else [])
+    cols = ["code", "price"] + [c for c in ("prev_close", "pct", "amount", "name")
+                                if c in snap.columns]
     out = snap[cols].copy()
     out["code"] = out["code"].astype(str).str.zfill(6)
     out["price"] = pd.to_numeric(out["price"], errors="coerce")
@@ -119,6 +123,33 @@ def load_panel(cfg: Config) -> pd.DataFrame:
     df["date"] = df["date"].astype(str).str.replace("-", "", regex=False).str[:8]
     df["price"] = pd.to_numeric(df["price"], errors="coerce")
     return df.pivot_table(index="date", columns="code", values="price", aggfunc="last")
+
+
+def load_panel_extra(cfg: Config) -> pd.DataFrame:
+    """读回价格面板的附加列（date/code/prev_close/pct/name），供回测涨停可交易性过滤。
+
+    旧存档无这些列 → 返回空表，回测跳过涨停过滤（不误伤）。
+    """
+    if not os.path.isdir(cfg.history_dir):
+        return pd.DataFrame()
+    frames = []
+    for fn in sorted(os.listdir(cfg.history_dir)):
+        if fn.startswith(_PANEL_PREFIX) and fn.endswith(".csv"):
+            try:
+                f = pd.read_csv(os.path.join(cfg.history_dir, fn), dtype={"code": str})
+            except Exception:
+                continue
+            cols = [c for c in ("date", "code", "prev_close", "pct", "name")
+                    if c in f.columns]
+            if {"date", "code", "pct"}.issubset(cols):
+                frames.append(f[cols])
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, ignore_index=True)
+    df["date"] = df["date"].astype(str).str.replace("-", "", regex=False).str[:8]
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    df["pct"] = pd.to_numeric(df["pct"], errors="coerce")
+    return df
 
 
 def _parse_date_col(s: pd.Series) -> pd.Series:

@@ -24,13 +24,25 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .factors import score_exposure, weight_fingerprint
-from .history import load_history, load_panel
+from .factors import attribution_block, score_exposure, weight_fingerprint
+from .history import load_history, load_panel, load_panel_extra
 
 # 回测周期（单位：快照日，即历史快照序列上的位置差）
 HORIZONS = (1, 5, 20, 60)
 
-FACTORS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity", "f_lowrisk")
+FACTORS = ("f_value", "f_quality", "f_momentum", "f_lowvol", "f_liquidity",
+           "f_lowrisk", "f_margin", "f_holder")
+
+
+def _limit_pct(codes: pd.Series, names: pd.Series | None) -> np.ndarray:
+    """涨跌幅限制（%）：主板 10、ST 5、创业板/科创板 20、北交所 30。"""
+    c = codes.astype(str)
+    lim = np.where(c.str.startswith(("300", "301", "688", "689")), 20.0,
+                   np.where(c.str.match(r"^(43|83|87|92)\d{4}$"), 30.0, 10.0))
+    if names is not None:
+        is_st = names.astype(str).str.upper().str.contains("ST", na=False).to_numpy()
+        lim = np.where(is_st, 5.0, lim)
+    return lim
 
 
 def recompute_score(h: pd.DataFrame, cfg: Config) -> tuple[pd.Series, str]:
@@ -49,11 +61,18 @@ def recompute_score(h: pd.DataFrame, cfg: Config) -> tuple[pd.Series, str]:
     return s, "recomputed"
 
 
-def _panel_forward(h: pd.DataFrame, panel: pd.DataFrame) -> pd.DataFrame:
-    """从价格面板取前向收益（修幸存者偏差）。
+def _panel_forward(h: pd.DataFrame, panel: pd.DataFrame,
+                   cfg: Config | None = None,
+                   extra: pd.DataFrame | None = None) -> pd.DataFrame:
+    """从价格面板取前向收益（修幸存者偏差），并扣除涨停/跌停不可成交的样本。
 
     面板是宽表 index=YYYYMMDD、columns=code。停牌日 panel 缺价格 → 先 ffill(20) 用
     停牌前最后收盘（估值连续），再 shift(-N) 取第 N 个快照日。
+
+    可交易性（2026-12）：A股不能做空，涨停日买不进（一字板更甚）、跌停日卖不出，
+    若按收盘价计入会系统性虚高多头组收益。extra（load_panel_extra，含 pct/name）存在
+    且 cfg.bt_exclude_limit=True 时：买入日 pct ≥ 涨停幅度−tol → 该样本 fwd 置 NaN；
+    卖出日（date+N）pct ≤ −(跌停幅度−tol) → 同样剔除。旧存档无 pct 列 → 自动跳过。
     """
     p = panel.copy()
     p.index = pd.to_datetime(p.index.astype(str), format="%Y%m%d", errors="coerce")
@@ -67,16 +86,69 @@ def _panel_forward(h: pd.DataFrame, panel: pd.DataFrame) -> pd.DataFrame:
     codes = h["code"].astype(str).str.zfill(6)
     mi = pd.MultiIndex.from_arrays([dates, codes])
     price_now = pd.to_numeric(h["price"], errors="coerce").to_numpy(dtype=float)
+
+    # 涨停/跌停掩码（可选）：pct 宽表 + 每只的涨跌幅限制
+    pct_wide = None
+    lim = np.zeros(len(h), dtype=float)
+    tol = 0.5
+    if (cfg is not None and getattr(cfg, "bt_exclude_limit", True)
+            and extra is not None and not extra.empty and "pct" in extra.columns):
+        ex = extra.copy()
+        ex["date"] = pd.to_datetime(ex["date"].astype(str), format="%Y%m%d",
+                                    errors="coerce")
+        ex = ex[~ex["date"].isna()]
+        pct_wide = ex.pivot_table(index="date", columns="code", values="pct",
+                                  aggfunc="last")
+        pct_wide.columns = pct_wide.columns.astype(str).str.zfill(6)
+        name_map = (ex.drop_duplicates("code", keep="last").set_index("code")["name"]
+                    if "name" in ex.columns else None)
+        lim = _limit_pct(codes, codes.map(name_map) if name_map is not None else None)
+        tol = float(getattr(cfg, "bt_limit_tol", 0.5))
+
+    stats = {"excluded": 0, "days": 0}
     for n in HORIZONS:
         sh = p.shift(-n)
         # 新 pandas 的 stack 不再支持 dropna 参数（NA 行本来就保留），直接 stack
         long = sh.stack()
         vals = pd.to_numeric(long.reindex(mi), errors="coerce").to_numpy(dtype=float)
-        h[f"fwd_{n}"] = vals / price_now - 1.0
+        fwd = vals / price_now - 1.0
+        if pct_wide is not None:
+            buy_pct = pd.to_numeric(pct_wide.stack().reindex(mi),
+                                    errors="coerce").to_numpy(dtype=float)
+            sell_pct = pd.to_numeric(pct_wide.shift(-n).stack().reindex(mi),
+                                     errors="coerce").to_numpy(dtype=float)
+            blocked = ((buy_pct >= lim - tol) | (sell_pct <= -(lim - tol)))
+            blocked = np.where(np.isnan(blocked), False, blocked)
+            stats["excluded"] += int(blocked.sum())
+            fwd = np.where(blocked, np.nan, fwd)
+        h[f"fwd_{n}"] = fwd
+    h.attrs["limit_excluded"] = stats
     return h
 
 
-def _forward_returns(h: pd.DataFrame, panel: pd.DataFrame | None = None) -> pd.DataFrame:
+def _lookahead(h: pd.DataFrame) -> dict:
+    """前视偏差检查：notice_date（财报披露日）晚于快照日的行占比。
+
+    快照里的 roe/净利同比来自东财 clist「当日值」，理论上按披露进度更新；但如果
+    数据商提前更新（或静态库回填了未来报告期），回测就会用上未来数据。>5% 视为可疑。
+    """
+    if "notice_date" not in h.columns or "date" not in h.columns:
+        return {}
+    nd = pd.to_datetime(h["notice_date"], errors="coerce")
+    if nd.notna().sum() == 0:
+        return {}
+    d = pd.to_datetime(h["date"], errors="coerce")
+    bad = (nd.notna() & d.notna() & (nd > d)).to_numpy()
+    rows = int(bad.sum())
+    if rows == 0:
+        return {"rows": 0, "ratio": 0.0, "days": 0}
+    return {"rows": rows, "ratio": round(rows / max(1, len(h)), 4),
+            "days": int(pd.Series(d[bad]).dt.normalize().nunique())}
+
+
+def _forward_returns(h: pd.DataFrame, panel: pd.DataFrame | None = None,
+                    cfg: Config | None = None,
+                    extra: pd.DataFrame | None = None) -> pd.DataFrame:
     """为每个 (date, code) 计算到未来第 N 个快照日的区间收益。
 
     有价格面板 → 从面板取（无幸存者偏差）；无面板（旧存档）→ 回退按当日池序列 shift。
@@ -84,7 +156,7 @@ def _forward_returns(h: pd.DataFrame, panel: pd.DataFrame | None = None) -> pd.D
     h = h.sort_values(["code", "date"]).copy()
     if panel is not None and not panel.empty:
         try:
-            return _panel_forward(h, panel)
+            return _panel_forward(h, panel, cfg, extra)
         except Exception:
             pass
     g = h.groupby("code", group_keys=False)
@@ -142,11 +214,17 @@ def _health(bt: dict, cfg: Config) -> dict:
     ic = float(m.get("ic_mean") or 0.0)
     hit = float(m.get("hit_rate") or 0.0)
     excess = float(m.get("excess_mean") or 0.0)
+    lk = bt.get("lookahead") or {}
+    lk_ratio = float(lk.get("ratio") or 0.0)
     if ic < 0 and hit < cfg.health_hit_warn:
         return {"status": "fail",
                 "reason": (f"主周期 {bt.get('main_horizon')}日 RankIC={ic:+.3f}、多头占优 "
                            f"{hit:.0%}、相对基准超额 {excess:+.2%} —— 因子方向存疑，"
                            f"请勿据此下单，先按报告的分因子 IC 排查哪一环在帮倒忙。")}
+    if lk_ratio > 0.05:
+        return {"status": "warn",
+                "reason": (f"财务数据疑似前视：{lk_ratio:.0%} 的历史行 notice_date 晚于快照日"
+                           f"（{lk.get('days', 0)} 天），质量因子回测可能偏高，需核查数据商更新时点。")}
     if ic < 0 or excess < 0:
         return {"status": "warn",
                 "reason": (f"主周期 RankIC={ic:+.3f}、相对基准超额 {excess:+.2%}，"
@@ -165,7 +243,11 @@ def run_backtest(cfg: Config) -> dict:
         panel = load_panel(cfg)
     except Exception:
         panel = pd.DataFrame()
-    h = _forward_returns(h, panel)
+    try:
+        extra = load_panel_extra(cfg)
+    except Exception:
+        extra = pd.DataFrame()
+    h = _forward_returns(h, panel, cfg, extra)
     h["score_use"], score_src = recompute_score(h, cfg)
     cost = float(cfg.bt_cost_per_side)
     cost_levels = tuple(getattr(cfg, "bt_cost_levels", (0.0, cost)))
@@ -247,6 +329,8 @@ def run_backtest(cfg: Config) -> dict:
         "score_src": score_src,
         "wfp": weight_fingerprint(cfg),
         "fwd_src": "panel" if (panel is not None and not panel.empty) else "pool",
+        "limit_excluded": (h.attrs or {}).get("limit_excluded", {}).get("excluded", 0),
+        "lookahead": _lookahead(h),
         # 兼容旧字段：报告/飞书读这些
         "valid_days": main["valid_days"],
         "n_cross": int(len(h) / max(1, h["date"].nunique())),
@@ -258,5 +342,11 @@ def run_backtest(cfg: Config) -> dict:
         "hit_rate": main["hit_rate"],
         "excess_mean": main["excess_mean"],
     }
+    # 标定纪律：最新一天的实测方差占比 / 因子相关 / 偏离告警
+    try:
+        latest = h[h["date"] == h["date"].max()].assign(score=h["score_use"])
+        out.update(attribution_block(latest, cfg))
+    except Exception:
+        pass
     out["health"] = _health(out, cfg)
     return out

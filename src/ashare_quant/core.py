@@ -87,6 +87,25 @@ def _truthy(v) -> bool:
     return bool(v)
 
 
+def deep_archive_frame(cand: pd.DataFrame, deep: pd.DataFrame) -> pd.DataFrame:
+    """深检全量存档帧（deep_top 行，附加 score/score_adj/rank）。
+
+    附加②：apply_deep_adj 返回的 deep_disp 只含进 Top 的 code（展示用），第 51-100 名
+    的深检信号被丢掉，deepbt 无法回答"第 51-100 名加上加成会不会进榜"。存档用全量，
+    展示仍用 top 子集。
+    """
+    if deep is None or deep.empty:
+        return deep
+    out = deep.copy()
+    for col in ("score", "score_adj", "rank"):
+        if col in cand.columns:
+            lut = dict(zip(cand["code"].astype(str), cand[col]))
+            out[col] = out["code"].astype(str).map(lut)
+    if "rank" in out.columns:
+        out = out.sort_values("rank", na_position="last")
+    return out
+
+
 def select_top(cand: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     """按 score_adj 取 Top N，并施加单行业上限（组合约束）。
 

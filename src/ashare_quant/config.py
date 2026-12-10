@@ -78,6 +78,12 @@ class Config:
         self.w_momentum: float = _env("W_MOMENTUM", 0.15)
         self.w_lowvol: float = _env("W_LOWVOL", 0.15)
         self.w_liquidity: float = _env("W_LIQUIDITY", 0.0)   # 已降为约束，权重默认 0
+        # 资金面/筹码面因子（2026-12 三件套）：默认 0 权重先攒 IC，验证有效后给权。
+        # f_margin = 融资余额 20 日变化率（杠杆资金流入）；f_holder = 股东户数环比取负
+        # （户数减少=筹码集中）。因子照常计算/存档，per_factor_ic 会给出单因子 IC。
+        self.w_margin: float = _env("W_MARGIN", 0.0)
+        self.w_holder: float = _env("W_HOLDER", 0.0)
+        self.margin_window: int = _env("MARGIN_WINDOW", 20)    # 融资余额变化回看交易日
         # 低波与低换手合并槽位：默认关闭（换手率已退出打分）；True 可复现旧口径做 A/B。
         self.merge_lowrisk: bool = _env("MERGE_LOWRISK", False)
 
@@ -165,11 +171,13 @@ class Config:
 
         # ---- 历史60日真实波动率（低波动因子数据源）----
         self.vol_days: int = _env("VOL_DAYS", 60)      # 波动率回看天数
-        self.vol_concurrency: int = _env("VOL_CONCURRENCY", 8)  # 并行抓取线程数
+        # 并发 8→10、熔断 240→360s（2026-12）：12-10 实测 K 线覆盖仅 72%，
+        # 28% 的票 turnover20/ret_120 缺失 → 流动性硬约束与 12-1 动量静默失效。
+        self.vol_concurrency: int = _env("VOL_CONCURRENCY", 10)  # 并行抓取线程数
         # 全市场K线抓取整体熔断(秒)：东财 push2his 故障时单只超时×重试×全市场会卡数小时，
         # 到点即用已抓到的部分继续。K线部分覆盖时缺失股票的低波因子归 0（中性，不引入
         # 单日振幅噪声）；仅当 vol_map 全空才回退当日振幅代理（见 factors._raw_lowvol）。
-        self.vol_kline_deadline: int = _env("VOL_KLINE_DEADLINE", 240)
+        self.vol_kline_deadline: int = _env("VOL_KLINE_DEADLINE", 360)
         self.vol_annualize: float = _env("VOL_ANNUALIZE", 252.0)  # 年化因子
         # K 线回看自然日：ret_120(120 交易日) 需要 ≥121 根，A股 1 自然年≈244 交易日。
         # 200 自然日只有 ~135 根，余量仅 14 根——一只票停牌几天 ret_120 就算不出来，
@@ -198,6 +206,13 @@ class Config:
         self.fund_bonus_hold: float = _env("FUND_BONUS_HOLD", 0.0625)  # 大基金持平持有 → 分数加成
         self.fund_bonus_cut: float = _env("FUND_BONUS_CUT", -0.05)  # 大基金减持 → 扣分（环比为负）
         self.fund_change_thresh: float = _env("FUND_CHANGE_THRESH", 0.05)  # 环比增减判定阈值(%)
+        # 北向持股（季度披露，2024-08 后无日频个股数据）：从十大股东里的
+        # 「香港中央结算有限公司」读持股比例环比，作为深检层离散加成（不进全市场因子）。
+        self.hkcc_keywords: list[str] = [k.strip() for k in
+            os.environ.get("HKCC_KEYWORDS", "香港中央结算").split(",") if k.strip()]
+        self.hkcc_thresh: float = _env("HKCC_THRESH", 0.3)      # 环比增减判定阈值(百分点)
+        self.hkcc_bonus_up: float = _env("HKCC_BONUS_UP", 0.05)   # 北向增持 → 加分
+        self.hkcc_bonus_down: float = _env("HKCC_BONUS_DOWN", -0.03)  # 北向减持 → 扣分
         self.fund_keywords: list[str] = [k.strip() for k in
             os.environ.get("FUND_KEYWORDS",
                 "社保基金,全国社保,基本养老保险,养老金,中央汇金,证金,中国证券金融,"
@@ -340,6 +355,10 @@ class Config:
         # 单边交易成本近似（印花税+佣金+滑点），回测分组收益扣 2×单边（多空两端）。
         # 20 日持仓周期假设一次买卖；近似值，报告注明非真实净值。
         self.bt_cost_per_side: float = _env("BT_COST_PER_SIDE", 0.0015)
+        # 可交易性过滤（2026-12）：涨停/跌停日按不可成交剔除（A股不能做空，涨停买不进、
+        # 跌停卖不出；一字板尤甚）。需要价格面板带 pct/name 列（新存档有，旧存档自动跳过）。
+        self.bt_exclude_limit: bool = _env("BT_EXCLUDE_LIMIT", True)
+        self.bt_limit_tol: float = _env("BT_LIMIT_TOL", 0.5)   # 距涨停板价容差(%)
         # IC/IR 滚动加权：需要 ≥60 日历史才有统计意义，默认关；单因子 IC 分解表先输出。
         self.icir_weighted: bool = _env("ICIR_WEIGHTED", False)
         # 成本敏感性测试的档位（单边，元/元）：报告主周期超额在各档成本下的表现。
