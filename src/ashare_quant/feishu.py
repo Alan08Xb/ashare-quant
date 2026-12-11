@@ -23,6 +23,7 @@ import time
 import requests
 
 from .config import Config, health_label, weights_label
+from .report import universe_line
 
 # ---- 选股结果表 ----
 # 排名 | 代码 | 名称 | 行业 | 现价 | 今涨跌 | 60日涨幅 | ROE% | 净利同比 | 毛利率 | PE | PB | 流通市值 | 换手 | 精调分 | 因子分
@@ -154,7 +155,7 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
     bt = backtest or {}
 
     # ---- 顶部：股票池 + 权重 + 自我检验摘要 + 健康度闸门 ----
-    lines = [f"**股票池**：{meta.get('universe', '—')}",
+    lines = [f"**股票池**：{universe_line(meta)}",
              f"**因子权重**（目标方差占比）：{weights_label(meta)}"]
     if meta.get("degraded"):
         lines.append("⚠️ **今日东财接口异常，数据已降级**（新浪源）：行业/动量等字段缺失，"

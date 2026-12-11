@@ -148,19 +148,24 @@ def portfolio_cost(top: pd.DataFrame, cfg: Config, aum: float | None = None,
 
 
 def aum_ladder(top: pd.DataFrame, cfg: Config, sigma: dict | None = None,
-               excess_mean: float | None = None) -> list[dict]:
+               excess_mean: float | None = None,
+               cost_mult: float = 1.0) -> list[dict]:
     """资金量阶梯：同一批持仓在不同 AUM 下的往返成本（bp）与扣成本后超额。
 
     excess_mean = 未扣成本的组合日均超额（回测主周期），给了就顺带算 net。
+    cost_mult  = 成本摊销系数（本期换手比例）：与主表 excess_net 同口径，
+                 否则阶梯表会比主表多扣 2 倍，读者会以为两处数字打架。
     """
     levels = getattr(cfg, "bt_aum_levels", (1e5, 1e6, 5e6, 2e7)) or ()
+    mult = float(cost_mult) if (cost_mult == cost_mult and cost_mult >= 0) else 1.0
     out = []
     for aum in levels:
         c = portfolio_cost(top, cfg, aum=aum, sigma=sigma)
         row = {"aum": float(aum), "rt_bp": c["rt_bp"], "fee_rt_bp": c["fee_rt_bp"],
-               "impact_rt_bp": c["impact_rt_bp"], "rt_frac": c["rt_frac"]}
+               "impact_rt_bp": c["impact_rt_bp"], "rt_frac": c["rt_frac"],
+               "cost_mult": mult}
         if excess_mean is not None and excess_mean == excess_mean:
-            row["excess_net"] = float(excess_mean) - c["rt_frac"]
+            row["excess_net"] = float(excess_mean) - c["rt_frac"] * mult
         out.append(row)
     return out
 

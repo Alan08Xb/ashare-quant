@@ -252,7 +252,12 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     # 9) 元信息
     meta = {
         "source": "eastmoney",
-        "universe": industry_stats(uni),
+        "universe": industry_stats(uni, len(first_pass)),
+        # 池子三层行数（P1-5）：报告头写"原始 → 清洗 → 可交易"，
+        # 单看 industry_stats 的 3419 会让人以为被流动性过滤的 882 只还在池里。
+        "universe_rows": int(len(snap)),
+        "clean_rows": int(len(uni)),
+        "scored_rows": int(len(first_pass)),
         "w_value": cfg.w_value, "w_quality": cfg.w_quality,
         "w_momentum": cfg.w_momentum, "w_lowvol": cfg.w_lowvol,
         "w_liquidity": cfg.w_liquidity,
@@ -276,6 +281,12 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     except Exception:
         pass
     meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    # 影子权重诊断（P1-7）：低波正交后前 50 名会变多少人（只观察，不改生产权重）
+    try:
+        from .factors import shadow_block
+        meta["shadow"] = shadow_block(first_pass, cfg)
+    except Exception:
+        pass
     if qdiag:
         meta["data_quality"] = {"verdict": qdiag.get("verdict"),
                                  "warns": qdiag.get("warns") or [],

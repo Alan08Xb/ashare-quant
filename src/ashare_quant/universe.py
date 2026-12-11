@@ -164,7 +164,22 @@ def _is_limit_up(d: pd.DataFrame) -> pd.Series:
     return (lim - pct) <= 0.3
 
 
-def industry_stats(d: pd.DataFrame) -> str:
-    return (f"{d.attrs.get('n_before', '?')} → {d.attrs.get('n_after', '?')} 只 | "
+def industry_stats(d: pd.DataFrame, scored: int | None = None) -> str:
+    """一行描述股票池。scored=可交易（打分）行数——清洗后还会被流动性/波动约束再剔一部分，
+    不写出来会让人以为"被剔的票仍在池里"。三层：原始 → 清洗 → 可交易。
+    """
+    n0 = d.attrs.get("n_before", "?")
+    n1 = d.attrs.get("n_after", "?")
+    head = f"{n0} → {n1} 只"
+    if scored is not None:
+        try:
+            s = int(scored)
+            if str(n1) != "?" and s != int(n1):
+                head = f"{n0} → 清洗 {n1} → 可交易 {s} 只"
+            elif s == int(n1):
+                head = f"{n0} → 清洗 {n1} 只"
+        except (TypeError, ValueError):
+            pass
+    return (f"{head} | "
             f"行业数 {d['industry'].nunique()} | "
             f"市值中位数 {d['floatcap'].median()/1e8:.0f} 亿")

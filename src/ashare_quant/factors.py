@@ -165,6 +165,30 @@ def standardize(df: pd.DataFrame, s: pd.Series, cfg: Config) -> pd.Series:
     return z.replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
 
+def orth_residual(target: pd.Series, base: pd.DataFrame,
+                  min_rows: int = 30) -> pd.Series:
+    """横截面 OLS 残差：target 对 base 的若干因子回归后取残差（影子权重用）。
+
+    为什么：A 股低 PB 往往也是低波，价值×低波 ρ=0.56（2026-12-11 实测），等权合成
+    等于同一批票被计两次分。取残差后 f_lowvol_orth 只保留"与价值/质量/动量无关的
+    那部分低波"。只用于 score_shadow 诊断，生产分仍用 f_lowvol（样本不足前不改）。
+    样本不足或缺列返回全 NaN（下游中性处理）。
+    """
+    y = pd.to_numeric(target, errors="coerce")
+    cols = list(base.columns)
+    if not cols or y.notna().sum() < min_rows:
+        return pd.Series(np.nan, index=target.index, dtype=float)
+    X = base[cols].apply(pd.to_numeric, errors="coerce")
+    ok = y.notna() & X.notna().all(axis=1)
+    if int(ok.sum()) < min_rows:
+        return pd.Series(np.nan, index=target.index, dtype=float)
+    Xm = np.column_stack([np.ones(int(ok.sum())), X[ok].to_numpy(dtype=float)])
+    beta, *_ = np.linalg.lstsq(Xm, y[ok].to_numpy(dtype=float), rcond=None)
+    out = pd.Series(np.nan, index=target.index, dtype=float)
+    out.loc[ok] = y[ok].to_numpy(dtype=float) - Xm @ beta
+    return out
+
+
 def industry_neutralize(df: pd.DataFrame, factor: pd.Series, cfg: Config) -> pd.Series:
     """行业中性化（业内去均值）：保留给诊断/单测用。
 
@@ -488,25 +512,35 @@ def add_momentum_columns(df: pd.DataFrame, closes: dict,
     return out
 
 
-def flag_oneoff_profit(df: pd.DataFrame) -> pd.Series:
-    """识别一次性损益票（质量因子防失真，2026-12-09）。
+def flag_oneoff_profit(df: pd.DataFrame, cfg: Config | None = None) -> pd.Series:
+    """识别一次性损益票（质量因子防失真，2026-12-09；低基数判据 2026-12-11 补）。
 
     判据（任一命中即标 True）：
       1) 净利 > 营收（营收>0 时）——营业外收益/出售资产等非经常性损益主导利润，
          最典型：好想你 2026Q3 净利 11.7 亿 > 营收 10.3 亿、np_yoy +24939%；
-      2) 净利同比 >200% 且 营收同比 <0 ——利润与营收严重背离，增长不可持续。
+      2) 净利同比 >200% 且 营收同比 <0 ——利润与营收严重背离，增长不可持续；
+      3) 净利同比 >200% 且 ROE <5% ——低基数型：去年利润接近 0 时同比爆表，利润不是
+         主营能力（实测 2026-12-11：歌华有线 np_yoy +7146% / ROE 0.98% 排到榜二，
+         投资净收益占归母 119%）。旧判据要求"营收负增长"，营收还在增长时漏检；
+         实测全市场命中 84 只、其中 3 只进 Top50，剔除后只换 3 个名次，代价小。
     命中后 compute_factors 会把 roe/np_yoy 置 NaN：ROE 与净利同比由同一笔
-    一次性收益推高，双双失真，质量因子中性化比"当真"更稳。
+    一次性收益/低基数推高，双双失真，质量因子中性化比"当真"更稳。
     """
     npf = _num_col(df, "net_profit")
     rev = _num_col(df, "revenue")
     npy = _num_col(df, "np_yoy")
     revy = _num_col(df, "revenue_yoy")
+    roe = _num_col(df, "roe")
+    cfg = cfg or Config()
     flag = pd.Series(False, index=df.index, dtype=bool)
     if npf.notna().any() and rev.notna().any():
         flag |= (npf > rev) & (rev > 0)
     if npy.notna().any() and revy.notna().any():
         flag |= (npy > 200) & (revy < 0)
+    g = float(getattr(cfg, "oneoff_npy_growth", 200.0))
+    rmax = float(getattr(cfg, "oneoff_roe_max", 5.0))
+    if npy.notna().any() and roe.notna().any():
+        flag |= (npy > g) & (roe < rmax)
     return flag.fillna(False)
 
 
@@ -519,7 +553,7 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
 
     # 一次性损益票：净利>营收 或 净利暴增但营收负增长 → roe/np_yoy 置 NaN（质量中性）。
     # 必须在 ROE 口径保护与打分之前做，否则失真值会先进 winsorize/中性化。
-    d["oneoff_profit"] = flag_oneoff_profit(d)
+    d["oneoff_profit"] = flag_oneoff_profit(d, cfg)
     if d["oneoff_profit"].any():
         d.loc[d["oneoff_profit"], ["roe", "np_yoy"]] = np.nan
 
@@ -537,6 +571,12 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
     d["f_quality"] = standardize(d, _raw_quality(d, cfg), cfg)
     d["f_momentum"] = standardize(d, _raw_momentum(d, cfg), cfg)
     d["f_lowvol"] = standardize(d, _raw_lowvol(d, vol_map), cfg)
+    # 影子权重（P1-7）：低波对价值/质量/动量取残差，剥离"低 PB 也是低波"的重复计分。
+    # 产物只进 score_shadow 与 meta 诊断（榜单重叠度），不参与 select_top。
+    if getattr(cfg, "shadow_orth_lowvol", True):
+        d["f_lowvol_orth"] = standardize(
+            d, orth_residual(d["f_lowvol"],
+                             d[["f_value", "f_quality", "f_momentum"]]), cfg)
     d["f_liquidity"] = standardize(d, _raw_liquidity(d), cfg)
     # 资金面/筹码面因子（默认权重 0）：照常计算存档，供 per_factor_ic 攒 IC 验证
     d["f_margin"] = standardize(d, _raw_margin(d), cfg)
@@ -561,8 +601,54 @@ def compute_factors(df: pd.DataFrame, cfg: Config, vol_map: dict | None = None) 
         if c in d.columns and w > 0:
             raw = raw + w * d[c].astype(float)
     d["score"] = zscore(raw)
+    if "f_lowvol_orth" in d.columns:
+        raw_s = pd.Series(0.0, index=d.index, dtype=float)
+        for c, w in exp.items():
+            if w <= 0:
+                continue
+            col = "f_lowvol_orth" if c == "f_lowvol" else c
+            if col in d.columns:
+                raw_s = raw_s + w * d[col].astype(float)
+        d["score_shadow"] = zscore(raw_s)
     d["rank"] = d["score"].rank(ascending=False, method="first")
     return d
+
+
+def shadow_block(df: pd.DataFrame, cfg: Config | None = None,
+                 top_n: int | None = None) -> dict:
+    """影子权重诊断块（P1-7）：生产分榜 vs 正交低波分榜的差异，写 meta.json 供观察。
+
+    只回答一个问题：把"低波×价值"的重复计分剥掉后，前 N 名会变多少人。生产分与
+    榜单仍用 score（不改权重），样本 <40 个已结算批次前只看不动。
+    """
+    cfg = cfg or Config()
+    n = int(top_n or cfg.top_n)
+    if "score_shadow" not in df.columns:
+        return {"enabled": False}
+    a = pd.to_numeric(df["score"], errors="coerce")
+    b = pd.to_numeric(df["score_shadow"], errors="coerce")
+    ok = a.notna() & b.notna()
+    if int(ok.sum()) < 30:
+        return {"enabled": False, "rows": int(ok.sum())}
+    try:
+        corr = float(a[ok].corr(b[ok], method="spearman"))
+    except Exception:
+        corr = float("nan")
+    top_a = set(df.loc[a.nlargest(n).index, "code"].astype(str))
+    top_b = set(df.loc[b.nlargest(n).index, "code"].astype(str))
+    return {
+        "enabled": True,
+        "corr": round(corr, 4),
+        "overlap_top": int(len(top_a & top_b)),
+        "top_n": n,
+        "rows": int(ok.sum()),
+        "lowvol_corr_value": round(float(pd.to_numeric(df["f_lowvol"], errors="coerce")
+                                        .corr(pd.to_numeric(df["f_value"], errors="coerce"),
+                                              method="spearman")), 3),
+        "lowvol_corr_value_orth": round(float(pd.to_numeric(df["f_lowvol_orth"], errors="coerce")
+                                              .corr(pd.to_numeric(df["f_value"], errors="coerce"),
+                                                    method="spearman")), 3),
+    }
 
 
 def attribution_block(df: pd.DataFrame, cfg: Config | None = None) -> dict:

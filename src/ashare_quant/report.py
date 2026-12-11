@@ -117,6 +117,19 @@ def _max_weight(meta: dict) -> float:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.03
 
 
+def universe_line(meta: dict) -> str:
+    """股票池一行（P1-5 三层口径）：原始 → 清洗 → 可交易。
+
+    新库的 meta.universe 已是三层字符串；旧库/降级库只有两层，用 scored_rows
+    补"（实际打分 N 只）"，避免读者以为被流动性过滤的票仍在池里。
+    """
+    u = str(meta.get("universe") or "—")
+    n = meta.get("scored_rows")
+    if isinstance(n, (int, float)) and n == n and n > 0 and "可交易" not in u:
+        return f"{u}（实际打分 {int(n)} 只）"
+    return u
+
+
 def _bench_label(meta: dict, backtest: dict | None = None) -> str:
     """基准展示名（新产物写在 meta/bt；旧产物按 meta.benchmark 键回退，再退默认基准）。"""
     from .benchmark import BENCHMARKS, DEFAULT_BENCHMARK
@@ -154,6 +167,9 @@ def _data_quality_warn(meta: dict, backtest: dict | None = None) -> str:
     if meta.get("stale_db"):
         msgs.append(f"复用当日 {str(meta.get('data_time') or '')[:16].replace('T', ' ')} 落库的东财快照"
                     f"（云端重拉受限），价格与换手非最新盘中值")
+    # 库产物版本门禁（P1-4）：库里的 backtest.json 不是当前代码算的 → 新指标不可见
+    if meta.get("lib_stale"):
+        msgs.append(str(meta["lib_stale"]))
     cov = meta.get("kline_coverage")
     if isinstance(cov, (int, float)) and cov < 0.9:
         msgs.append(f"K 线覆盖 {float(cov) * 100:.0f}%（<90%）：turnover20/ret_120 缺失部分按中性处理，"
@@ -185,8 +201,12 @@ def _cost_line(meta: dict, backtest: dict | None = None) -> str:
     cap = c.get("capacity_10adv")
     cap_s = f" · 容量 {cap / 1e8:.2f}亿(单票≤10%ADV)" \
         if isinstance(cap, (int, float)) and cap == cap else ""
+    mult = (backtest or {}).get("cost_adj_mult")
+    adj_s = ""
+    if isinstance(mult, (int, float)) and mult == mult and mult < 0.999:
+        adj_s = f" · 净超额按换手 {mult:.0%} 摊销"
     return (f"成本口径：{c.get('mode', '—')} · 资金 {aum_s} · 往返 {_bp(c.get('rt_bp'))}"
-            f"（费用 {_bp(c.get('fee_rt_bp'))} + 冲击 {_bp(c.get('impact_rt_bp'))}）{cap_s}")
+            f"（费用 {_bp(c.get('fee_rt_bp'))} + 冲击 {_bp(c.get('impact_rt_bp'))}）{cap_s}{adj_s}")
 
 
 def _nav_svg(bt: dict) -> str:
@@ -428,7 +448,7 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
     lines = [
         f"# A股多因子选股 · {now}",
         "",
-        f"> **股票池**：{meta.get('universe','')}  ",
+        f"> **股票池**：{universe_line(meta)}  ",
         f"> **因子权重**（目标方差占比）：{weights_label(meta)}  ",
         f"> **0-100 分为榜内相对强度**（第一名恒 100，非绝对质量分；已按 ±2.5σ 截尾）  ",
         f"> **数据快照**：{meta.get('data_time','—')}（盘中每次跑榜会刷新，与上一榜的数字可能不同）  ",
@@ -469,13 +489,13 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         lines += [
             "## 自我检验（基于已积累历史快照）",
             "",
-            f"| 周期 | 组合超额(vs {_bench_label(meta, backtest)}) | 分组差(最高分-最低分) | RankIC | ICIR(非重叠) | 组合超额胜率 | 换手 |",
-            "|---|---|---|---|---|---|---|",
+            f"| 周期 | 组合超额(vs {_bench_label(meta, backtest)}) | 净超额(扣成本) | 分组差(最高分-最低分) | RankIC | ICIR(非重叠) | 组合超额胜率 | 持仓换手 |",
+            "|---|---|---|---|---|---|---|---|",
         ]
         hz = bt.get("horizons", {})
         for n in sorted(hz, key=int):
             p = hz[n]
-            lines.append(f"| {n}日 | {p.get('excess_mean', float('nan')):+.2%} | "
+            lines.append(f"| {n}日 | {p.get('excess_mean', float('nan')):+.2%} | {_pct(p.get('excess_net'))} | "
                          f"{p['spread_mean']:.2%} | {p['ic_mean']:.3f} | "
                          f"{p.get('icir_nonoverlap', float('nan')):+.2f} | "
                          f"{p.get('port_hit', p.get('hit_rate', float('nan'))):.0%} | {p.get('turnover', float('nan')):.0%} |")
@@ -484,10 +504,21 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
             f"> 前向收益从**全市场收盘价面板**取（无幸存者偏差）；ICIR 用步长=周期 的非重叠采样，"
             f"避免重叠窗口虚高；**组合超额 = 行业上限 {meta.get('industry_cap') or 0:.0%} + 单票 3% "
             f"约束的等权组合收益 − {_bench_label(meta, backtest)}**（A股不能做空，这个才是能落地的口径）；"
+            f"**净超额只扣本期真实换手那部分仓位的全仓往返成本**（旧口径每期全扣，样本期换手 36% 时高估约 2 倍）；"
             f"财务字段按披露日 as-of 对齐，晚于快照日自动回溯上一期。主周期 {bt.get('main_horizon')}日（持仓周期）；"
             f"历史天数越少越不具统计意义（健康度要求 ≥{bt.get('health_min_days', 20)} 天）。",
             "",
         ]
+        sh = meta.get("shadow") or {}
+        if sh.get("enabled"):
+            lines += [
+                f"> **影子权重（低波对价值/质量/动量正交后）**：与生产分秩相关 "
+                f"{float(sh.get('corr') or 0):+.3f}，前 {sh.get('top_n')} 名重叠 "
+                f"{sh.get('overlap_top')}/{sh.get('top_n')}；低波×价值 ρ "
+                f"{sh.get('lowvol_corr_value')} → {sh.get('lowvol_corr_value_orth')}。"
+                f"只观察、不改生产权重（样本不足）。",
+                "",
+            ]
         cmp_txt = cmp_line(meta, backtest)
         if cmp_txt:
             lines += [
@@ -511,7 +542,7 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         lines += [f"> **{cost_md}**", ""]
     lv = bt.get("cost_aum_levels") or []
     if lv:
-        lines += ["### 成本-资金量阶梯（主周期一次往返）", "",
+        lines += ["### 成本-资金量阶梯（主周期一次往返，净额按本期换手摊销）", "",
                   "| 资金量 | 往返成本 | 费用 | 冲击 | 扣成本后日均超额 |",
                   "|---|---|---|---|---|"]
         for r_ in lv:
@@ -705,6 +736,7 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
             for n in sorted(hz, key=int):
                 p = hz[n]
                 rows.append(f"<tr><td>{n}日</td><td class=\"big\">{p.get('excess_mean', float('nan')):+.2%}</td>"
+                            f"<td>{_pct(p.get('excess_net'))}</td>"
                             f"<td>{p['spread_mean']:.2%}</td><td>{p['ic_mean']:.3f}</td>"
                             f"<td>{p.get('icir_nonoverlap', float('nan')):+.2f}</td>"
                             f"<td>{p.get('port_hit', p.get('hit_rate', float('nan'))):.0%}</td><td>{p.get('turnover', float('nan')):.0%}</td>"
@@ -713,10 +745,11 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
             <div class="card">
               <h3>自我检验 <span class="tag">历史 {bt.get('days')} 个交易日 · 主周期 {bt.get('main_horizon')}日 · 前向收益取价格面板</span></h3>
               <table class="bt">
-                <tr><th>周期</th><th>组合超额(vs {_bench_label(meta, backtest)})</th><th>分组差</th><th>RankIC</th><th>ICIR(非重叠)</th><th>组合超额胜率</th><th>换手</th><th>样本</th></tr>
+                <tr><th>周期</th><th>组合超额(vs {_bench_label(meta, backtest)})</th><th>净超额(扣成本)</th><th>分组差</th><th>RankIC</th><th>ICIR(非重叠)</th><th>组合超额胜率</th><th>换手</th><th>样本</th></tr>
                 {''.join(rows)}
               </table>
               <p class="hint">组合超额 = 行业上限约束 + 单票 3% 的等权组合收益 − {_bench_label(meta, backtest)}（A股不能做空，看这个不看多空差）；
+              净超额只扣本期真实换手那部分仓位的全仓往返成本（旧口径每期全扣，换手 36% 时高估约 2 倍）；
               财务字段按披露日 as-of 对齐（晚于快照日回溯上一期）；ICIR 非重叠采样防重叠窗口虚高。积累 60 个交易日后才有统计意义。</p>
               {_cost_html(meta, backtest)}
               {cmp_html}
@@ -813,7 +846,7 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
 </style></head><body><div class="wrap">
 <h1>A股多因子选股 <small>更新于 {now}</small></h1>
 <div class="meta">
-  <span>股票池：{meta.get('universe','')}</span>
+  <span>股票池：{universe_line(meta)}</span>
   <span>数据快照：{meta.get('data_time','—')}</span>
   <span>0-100分为榜内相对强度（±2.5σ截尾，非绝对分）</span>
   <span>市值中性化：{'开' if meta.get('size_neutral') else '关'}</span>

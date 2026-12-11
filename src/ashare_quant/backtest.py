@@ -468,6 +468,7 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
                       if k != main_key and s is not None}
         pool_days = 0
         rows, ics, q5_sets = [], [], []
+        hold_sets: list[set] = []
         for day, grp in h.groupby("date"):
             g = grp.dropna(subset=["score_use", fwd])
             if len(g) < 50:
@@ -509,6 +510,7 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
             if g["score_use"].nunique() > 3:
                 ics.append(g["score_use"].corr(g[fwd], method="spearman"))
             q5_sets.append(set(g.loc[g["q5"] == 5, "code"].astype(str)))
+            hold_sets.append(set(sel["code"].astype(str).str.zfill(6)))
         res = pd.DataFrame(rows)
         if res.empty:
             continue
@@ -519,12 +521,25 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
                    if len(ic_sub) > 2 and ic_sub.std(ddof=0) > 0 else float("nan"))
         t_stat = (ic_sub.mean() / (ic_sub.std(ddof=0) / np.sqrt(len(ic_sub)))
                   if len(ic_sub) > 2 and ic_sub.std(ddof=0) > 0 else float("nan"))
-        # 换手率：相邻两次评估的 Top 组名单替换比例
-        turns = []
+        # 换手率：相邻两次评估的 Top 组（q5）名单替换比例——衡量打分稳定性
+        turns_q5 = []
         for a, b in zip(q5_sets, q5_sets[1:]):
+            if a and b:
+                turns_q5.append(1.0 - len(a & b) / max(len(a), len(b)))
+        # 实际持仓换手（成本摊销用）：相邻评估日 Top50 名单替换比例。
+        # 成本只应落在被换掉的那部分仓位上：全仓往返 × 本期换手。
+        turns = []
+        for a, b in zip(hold_sets, hold_sets[1:]):
             if a and b:
                 turns.append(1.0 - len(a & b) / max(len(a), len(b)))
         excess = float(res["excess"].mean())
+        cost_rt_mean = float(pd.to_numeric(res["cost_rt"], errors="coerce").mean())
+        turn = float(np.mean(turns)) if turns else float("nan")
+        # horizon=1 且日换手 36% 时旧口径（每期全扣）高估约 2.8 倍；horizon=20 时
+        # 相邻 20 日名单几乎全换 → mult≈1，与旧口径一致，历史结论不断档。
+        adj = bool(getattr(cfg, "bt_cost_turnover_adj", True))
+        mult = min(1.0, max(0.0, turn)) if (adj and turn == turn) else 1.0
+        cost_eff = cost_rt_mean * mult
         # 对照组：同一组合、同一批日，只换基准指数（缺该指数数据的日期跳过）
         cmp_excess: dict[str, float] = {}
         cmp_days: dict[str, int] = {}
@@ -545,12 +560,15 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
             "top_mean": float(res["top"].mean()),
             "bottom_mean": float(res["bottom"].mean()),
             "spread_mean": float(res["spread"].mean()),
-            "spread_net_mean": float(res["spread_net"].mean()),
+            "spread_net_mean": float(res["spread"].mean()) - cost_eff,
+            "spread_net_full_mean": float(res["spread_net"].mean()),
             "bench_mean": float(res["bench"].mean()),
             # 主指标：行业上限 + 单票 3% 的真实组合相对指数基准的超额
             "port_mean": float(res["port"].mean()),
             "excess_mean": excess,
-            "excess_net": excess - float(pd.to_numeric(res["cost_rt"], errors="coerce").mean()),
+            "excess_net": excess - cost_eff,
+            "excess_net_full": excess - cost_rt_mean,
+            "cost_adj_mult": mult,
             "q5_excess_mean": float(res["q5_excess"].mean()),
             "cash_mean": float(res["cash"].mean()),
             "port_names": float(res["names"].mean()),
@@ -559,7 +577,8 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
             # 对照基准超额（沪深300/中证1000/中证全指，同一组合只换基准）
             "cmp_excess": cmp_excess,
             "cmp_days": cmp_days,
-            "turnover": float(np.mean(turns)) if turns else float("nan"),
+            "turnover": turn,
+            "turnover_q5": float(np.mean(turns_q5)) if turns_q5 else float("nan"),
             "ic_mean": float(ic_all.mean()),
             "icir": float(ic_all.mean() / ic_all.std(ddof=0))
             if len(ic_all) > 2 and ic_all.std(ddof=0) > 0 else float("nan"),
@@ -569,8 +588,8 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
             "hit_rate": float((res["spread"] > 0).mean()),
             "excess_hit": float((res["excess"] > 0).mean()),
             "port_hit": float((res["excess"] > 0).mean()),
-            "cost_rt": float(pd.to_numeric(res["cost_rt"], errors="coerce").mean()),
-            "cost_rt_bp": float(pd.to_numeric(res["cost_rt"], errors="coerce").mean()) * 1e4,
+            "cost_rt": cost_rt_mean,
+            "cost_rt_bp": cost_rt_mean * 1e4,
         }
 
     if not per:
@@ -590,6 +609,8 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
         "cost_per_side_eff": main.get("cost_rt", 2 * cost) / 2.0,
         "cost_rt": main.get("cost_rt", 2 * cost),
         "cost_rt_bp": main.get("cost_rt_bp", 2 * cost * 1e4),
+        # 成本摊销系数（P1-1）：净超额只扣"本期换手比例×全仓往返"，1.0 = 旧全扣口径
+        "cost_adj_mult": main.get("cost_adj_mult", 1.0),
         # 固定 bp 阶梯（历史可对比）：往返成本 = 2×单边
         "cost_levels": [{"cost": c, "excess_net": main["excess_mean"] - 2 * c}
                         for c in cost_levels],
@@ -634,7 +655,8 @@ def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
                 "notes": pc["notes"],
             }
             out["cost_aum_levels"] = cost_mod.aum_ladder(
-                last_sel, cfg, sigma=sigma, excess_mean=main["excess_mean"])
+                last_sel, cfg, sigma=sigma, excess_mean=main["excess_mean"],
+                cost_mult=main.get("cost_adj_mult", 1.0))
     except Exception as e:
         out.setdefault("cost_warn", f"{type(e).__name__}: {e}")
 

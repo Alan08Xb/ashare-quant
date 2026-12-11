@@ -418,6 +418,20 @@ class Config:
         # 净值曲线：20 日重叠持仓的最大点数（抽样稀疏化，防止 HTML 过大）
         self.nav_max_points: int = _env("NAV_MAX_POINTS", 120)
 
+        # ---- 口径修正（2026-12-11 复盘落地）----
+        # 成本按每期真实换手摊销：excess_net = excess − 换手 × 全仓往返成本。
+        # 旧口径每期全扣一次全仓往返，horizon=1 且换手 36% 时高估约 2 倍（见 backtest.run_backtest）。
+        # 置 0 可回到旧的全扣口径（历史对照用）。
+        self.bt_cost_turnover_adj: bool = _env("BT_COST_TURNOVER_ADJ", True)
+        # 低基数利润判据（P1-3）：np_yoy 超过此值 且 ROE 低于此值 → 视为低基数/非主营，
+        # 质量因子的 roe/np_yoy 置 NaN（与 oneoff_profit 同处理）。成因：去年利润接近 0 时
+        # 同比爆表（歌华有线 +7146%、ROE 0.98% 进 Top2），旧判据要求"营收负增长"才拦。
+        self.oneoff_npy_growth: float = _env("ONEOFF_NPY_GROWTH", 200.0)
+        self.oneoff_roe_max: float = _env("ONEOFF_ROE_MAX", 5.0)
+        # 影子权重（P1-7）：低波对价值/质量/动量回归取残差后再打分，产出 score_shadow 与
+        # 榜单重叠度供观察；**不参与生产选股**（样本 <40 个已结算批次前不切权重）。
+        self.shadow_orth_lowvol: bool = _env("SHADOW_ORTH_LOWVOL", True)
+
         # ---- 数据质量日报（P3-11，2026-12）----
         # 必须在 clean_universe **之前**的原始快照上做：清洗会把停牌/亏损/低成交额
         # 整行剔掉，存档快照里 PE≤0 与停牌永远是 0 条（实测 2026-12-11），查不出问题。

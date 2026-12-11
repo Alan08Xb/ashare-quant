@@ -366,7 +366,10 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         print(f"      !! paper 台账失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
     meta = {
         "source": source,                 # 当日数据源：eastmoney=字段齐全 / sina=baostock 二次筛选补齐
-        "universe": industry_stats(uni),
+        "universe": industry_stats(uni, len(first_pass)),
+        "universe_rows": int(len(snap)),
+        "clean_rows": int(len(uni)),
+        "scored_rows": int(len(first_pass)),
         "w_value": cfg.w_value, "w_quality": cfg.w_quality,
         "w_momentum": cfg.w_momentum, "w_lowvol": cfg.w_lowvol,
         "w_liquidity": cfg.w_liquidity,
@@ -472,6 +475,25 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
                   "榜单分数与新模型不可比，请升级 NAS 部署", file=sys.stderr)
     except Exception:
         pass
+    # 库产物代码版本门禁（P1-4）：库里的 provenance.env.code_sha ≠ 当前代码 → 报告红条写明。
+    # 为什么：_run_from_db 直接渲染库里的 backtest.json，不重算——旧库会让新指标（成本/净值/
+    # 对照基准）静默缺失，读者却以为看的是 HEAD 的结果（2026-12-11 实测：库是 06:35 产物、
+    # 无 provenance，网页仍显示中证全指、无成本/净值）。
+    snap_db = dailydb.load_snapshot(cfg, day)
+    if snap_db is not None and not snap_db.empty:
+        # 旧库 meta 只有两层池子字符串；补可交易行数（P1-5），报告头才能写三层。
+        meta.setdefault("scored_rows", int(len(snap_db)))
+    try:
+        from . import provenance as prov_mod
+        cur_sha = prov_mod.code_sha()
+        lib_sha = str((((meta.get("provenance") or {}).get("env") or {})
+                       .get("code_sha")) or "")
+        if lib_sha and cur_sha and lib_sha != cur_sha:
+            meta["lib_stale"] = f"库产物由 {lib_sha} 生成，当前代码 {cur_sha}：成本/净值/对照基准等新指标未包含"
+        elif not lib_sha:
+            meta["lib_stale"] = "库产物无 provenance（旧代码生成）：成本/净值/对照基准等新指标未包含"
+    except Exception:
+        pass
     # 旧版 NAS 库 meta 缺新字段（12-10 前产物无 report_period/var_attr/kline_coverage）：
     # 用当日快照 + 静态库离线补齐，让报告头/方差归因/覆盖红条在复用旧库时同样生效。
     # 纯本地计算（秒级），不碰网络。
@@ -509,7 +531,7 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
     # Actions 东财被屏蔽，直接 baostock（快）；补到则用库 snapshot 重建 cand 重排。
     if deep.empty:
         print("[run] 库深检为空（拉取时失败），用 baostock 补深检…")
-        snap = dailydb.load_snapshot(cfg, day)
+        snap = snap_db
         if not snap.empty:
             cand = snap.sort_values("rank").head(max(cfg.top_n, cfg.deep_top))
             deep = deep_check_from_baostock(cand.head(cfg.deep_top), cfg)
@@ -536,7 +558,8 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
             print(f"      台账：结算 {n_set} 条到期记录")
         meta["paper"] = paper.write_stats(cfg)
         if not meta.get("provenance"):
-            meta["provenance"] = provenance.provenance_block(cfg, None, top)
+            # 传当日快照：归档要能自证「这份榜单来自哪份 snapshot」（P1-4，input_hash）。
+            meta["provenance"] = provenance.provenance_block(cfg, snap_db, top)
         print(f"      {paper.summary_line(meta['paper'])}")
     except Exception as e:
         print(f"      !! paper 台账失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
