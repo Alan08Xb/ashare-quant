@@ -1,0 +1,120 @@
+{
+  "ok": true,
+  "days": 13,
+  "horizons": {
+    "1": {
+      "valid_days": 2,
+      "top_mean": 0.0027478939239358366,
+      "bottom_mean": -0.001575907640634356,
+      "spread_mean": 0.004323801564570193,
+      "spread_net_mean": 0.0013238015645701926,
+      "bench_mean": 0.004617995167378375,
+      "port_mean": 0.005087757484451274,
+      "excess_mean": 0.0004697623170728999,
+      "excess_net": -0.0025302376829271,
+      "q5_excess_mean": -0.0018701012434425381,
+      "cash_mean": 0.0,
+      "port_names": 50.0,
+      "bench_label": "中证全指",
+      "bench_pool_days": 0,
+      "turnover": 0.35582822085889576,
+      "ic_mean": 0.055666486437417007,
+      "icir": NaN,
+      "icir_nonoverlap": NaN,
+      "t_stat": NaN,
+      "n_nonoverlap": 2,
+      "hit_rate": 0.5,
+      "excess_hit": 0.5,
+      "port_hit": 0.5
+    }
+  },
+  "main_horizon": 1,
+  "per_factor_ic": {},
+  "cost_per_side": 0.0015,
+  "cost_levels": [
+    {
+      "cost": 0.0,
+      "excess_net": 0.0004697623170728999
+    },
+    {
+      "cost": 0.001,
+      "excess_net": -0.0015302376829271001
+    },
+    {
+      "cost": 0.0015,
+      "excess_net": -0.0025302376829271
+    },
+    {
+      "cost": 0.0025,
+      "excess_net": -0.0045302376829271
+    },
+    {
+      "cost": 0.004,
+      "excess_net": -0.007530237682927101
+    }
+  ],
+  "score_src": "pit",
+  "pit": {
+    "enabled": true,
+    "rows": 25961,
+    "coverage": 1.0,
+    "changed": 0.0005,
+    "lag_days": 36.0,
+    "backfilled": 0.0,
+    "lookahead": 0.0,
+    "periods": 8
+  },
+  "benchmark": "csi_all",
+  "benchmark_label": "中证全指",
+  "wfp": "4cc315ca",
+  "fwd_src": "panel",
+  "limit_excluded": 4,
+  "lookahead": {
+    "rows": 0,
+    "ratio": 0.0,
+    "days": 0
+  },
+  "valid_days": 2,
+  "n_cross": 1997,
+  "top_mean": 0.0027478939239358366,
+  "bottom_mean": -0.001575907640634356,
+  "spread_mean": 0.004323801564570193,
+  "ic_mean": 0.055666486437417007,
+  "icir": NaN,
+  "hit_rate": 0.5,
+  "excess_mean": 0.0004697623170728999,
+  "var_attr": {
+    "f_value": 0.4106,
+    "f_quality": 0.3454,
+    "f_momentum": 0.1691,
+    "f_lowvol": 0.2324
+  },
+  "target": {
+    "f_value": 0.3,
+    "f_quality": 0.4,
+    "f_momentum": 0.15,
+    "f_margin": 0.0,
+    "f_holder": 0.0,
+    "f_lowvol": 0.15,
+    "f_liquidity": 0.0
+  },
+  "factor_corr": {
+    "f_value|f_quality": 0.089,
+    "f_value|f_momentum": 0.118,
+    "f_value|f_lowvol": 0.563,
+    "f_value|f_liquidity": 0.364,
+    "f_quality|f_momentum": -0.02,
+    "f_quality|f_lowvol": -0.106,
+    "f_quality|f_liquidity": -0.083,
+    "f_momentum|f_lowvol": 0.171,
+    "f_momentum|f_liquidity": 0.079,
+    "f_lowvol|f_liquidity": 0.665
+  },
+  "var_attr_warn": [
+    "f_lowvol"
+  ],
+  "health": {
+    "status": "review",
+    "reason": "仅 13 个交易日历史（<20），统计不具意义，仅供观察。"
+  }
+}
