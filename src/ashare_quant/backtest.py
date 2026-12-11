@@ -31,6 +31,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from . import cost as cost_mod
 from .config import Config
 from .core import select_top, target_weights
 from .factors import attribution_block, score_exposure, weight_fingerprint
@@ -247,8 +248,159 @@ def _health(bt: dict, cfg: Config) -> dict:
     return {"status": "ok", "reason": f"主周期 RankIC={ic:+.3f}、相对基准超额 {excess:+.2%}。"}
 
 
-def run_backtest(cfg: Config) -> dict:
-    """对已积累的历史快照做多周期 IC + 分位 + 多头超额检验。历史不足时返回空报告。"""
+def _ret_matrix(panel: pd.DataFrame) -> pd.DataFrame:
+    """价格面板（宽表 date×code）→ 相邻快照日的收益宽表（停牌 ffill 最多 5 日）。"""
+    p = panel.copy()
+    p.index = pd.to_datetime(p.index.astype(str), format="%Y%m%d", errors="coerce")
+    p = p[~p.index.isna()].sort_index()
+    p.columns = p.columns.astype(str).str.zfill(6)
+    p = p.ffill(limit=5)
+    return p.pct_change()
+
+
+def _bench_nav(cfg: Config, dates: list[str]) -> list[float]:
+    """基准（可复合）在这些日期上的净值，起点归一。成分缺失自动剔除并归一权重。"""
+    try:
+        closes = benchmark.load_closes(cfg)
+    except Exception:
+        return []
+    if closes.empty or not dates:
+        return []
+    key = (cfg.benchmark or benchmark.DEFAULT_BENCHMARK).lower()
+    comps = benchmark.BENCHMARKS.get(key, benchmark.BENCHMARKS[benchmark.DEFAULT_BENCHMARK])[1]
+    idx = pd.DatetimeIndex([pd.to_datetime(d, format="%Y%m%d", errors="coerce") for d in dates])
+    acc = pd.Series(0.0, index=range(len(dates)), dtype=float)
+    wsum = 0.0
+    for code, w in comps:
+        if code not in closes.columns:
+            continue
+        s = closes[code].reindex(idx, method="ffill")
+        base = float(s.iloc[0]) if pd.notna(s.iloc[0]) else np.nan
+        if not (base == base and base > 0):
+            continue
+        acc = acc + w * (s.to_numpy(dtype=float) / base)
+        wsum += w
+    if wsum <= 0:
+        return []
+    return list(acc.to_numpy(dtype=float) / wsum)
+
+
+def _drawdown(nav: list[float]) -> list[float]:
+    peak, out = -np.inf, []
+    for v in nav:
+        peak = max(peak, v)
+        out.append(v / peak - 1.0 if peak > 0 else 0.0)
+    return out
+
+
+def overlapping_nav(w_by_day: dict, panel: pd.DataFrame, cfg: Config,
+                    horizon: int = 20, sigma: dict | None = None) -> dict:
+    """20 日重叠持仓日频净值 + 回撤（P2-10）。
+
+    构造：每个快照日建一个批次，按当日榜单权重持有 horizon 个快照日；组合净值 = 所有
+    在持仓期内批次的累计收益等权平均。这是"每天都按榜单调仓、单批持 horizon 日"的
+    可执行近似——等效日换手 1/horizon（比"每日全换"低 20 倍），且与 fwd_20 的组合
+    超额同源（同一批持仓、同一面板价格）。
+
+    成本：每批在建仓时一次性扣一次往返成本（cost.portfolio_cost 按同日 amt20 分档）；
+    净值给 gross / net 两条，回撤按各自算。基准为指数净值，起点对齐。
+    """
+    rm = _ret_matrix(panel)
+    if rm.empty or not w_by_day:
+        return {}
+    idx = [d.strftime("%Y%m%d") for d in rm.index]
+    pos = {d: i for i, d in enumerate(idx)}
+    days = sorted({str(d).replace("-", "")[:8] for d in w_by_day} & set(pos))
+    if len(days) < 3:
+        return {}
+    cohorts = []
+    for d in days:
+        hold = w_by_day[d]
+        if hold is None or len(hold) == 0:
+            continue
+        hold = hold if isinstance(hold, pd.DataFrame) else \
+            pd.DataFrame({"code": hold.index, "weight": np.asarray(hold, dtype=float)})
+        hold = hold.drop_duplicates("code")
+        if float(hold["weight"].sum()) <= 0:
+            continue
+        hold = hold.assign(weight=hold["weight"] / float(hold["weight"].sum()))
+        wv = pd.Series(hold["weight"].to_numpy(dtype=float),
+                       index=hold["code"].astype(str).str.zfill(6).to_numpy())
+        try:
+            c_rt = float(cost_mod.portfolio_cost(hold, cfg, sigma=sigma)["rt_frac"])
+        except Exception:
+            c_rt = 2.0 * float(getattr(cfg, "bt_cost_per_side", 0.0015))
+        cohorts.append((d, wv, c_rt))
+    if not cohorts:
+        return {}
+
+    cum = {d: 1.0 for d, _, _ in cohorts}
+    start_i = pos[days[0]]
+    # 起点必须显式放一个 1.0 的基准点：否则净值序列的第一天已经带上了成本折扣，
+    # 累计收益 = 末值/首值-1 时成本会被约掉（gross 与 net 完全相同，成本等于没扣）。
+    rows = [{"date": idx[start_i], "port": 1.0, "port_net": 1.0}]
+    for i in range(start_i + 1, len(idx)):
+        g_vals, n_vals = [], []
+        for d, wv, c_rt in cohorts:
+            j = pos[d]
+            if j >= i or i - j > horizon:
+                continue
+            r = float((wv * rm.iloc[i].reindex(wv.index).fillna(0.0)).sum())
+            cum[d] *= (1.0 + r)
+            g_vals.append(cum[d])
+            n_vals.append(cum[d] * (1.0 - c_rt))
+        if not g_vals:
+            continue
+        rows.append({"date": idx[i], "port": float(np.mean(g_vals)),
+                     "port_net": float(np.mean(n_vals))})
+    if len(rows) < 2:
+        return {}
+    dates: list[str] = [str(r["date"]) for r in rows]
+    bench = _bench_nav(cfg, dates)
+    if len(bench) == len(rows):
+        for r, b in zip(rows, bench):
+            r["bench"] = b
+    port = [r["port"] for r in rows]
+    pnet = [r["port_net"] for r in rows]
+    bnav = [r.get("bench", np.nan) for r in rows]
+    dd = _drawdown(pnet)
+    bdd = _drawdown([b if b == b else 1.0 for b in bnav])
+    for r, x, y in zip(rows, dd, bdd):
+        r["dd"], r["bench_dd"] = float(x), float(y)
+
+    def _st(seq: list[float]) -> dict:
+        a = np.asarray([v for v in seq if v == v], dtype=float)
+        if len(a) < 2 or a[0] <= 0:
+            return {}
+        rets = np.diff(a) / a[:-1]
+        n = len(a)
+        total = float(a[-1] / a[0] - 1.0)
+        ann = float((1.0 + total) ** (252.0 / max(1, n - 1)) - 1.0)
+        vol = float(rets.std(ddof=1) * np.sqrt(252)) if len(rets) > 1 else float("nan")
+        sharpe = float(rets.mean() / rets.std(ddof=1) * np.sqrt(252))             if len(rets) > 1 and rets.std(ddof=1) > 0 else float("nan")
+        return {"total": total, "ann": ann, "vol": vol, "sharpe": sharpe,
+                "max_dd": float(min(_drawdown(list(a)))) if len(a) else float("nan")}
+
+    st = {"days": len(rows), "start": dates[0], "end": dates[-1],
+          "port": _st(port), "port_net": _st(pnet), "bench": _st(bnav)}
+    if st.get("port_net") and st.get("bench"):
+        st["excess_total"] = st["port_net"]["total"] - st["bench"]["total"]
+        st["excess_ann"] = st["port_net"]["ann"] - st["bench"]["ann"]
+    # 稀疏化（HTML 体积）：均匀抽样到 nav_max_points，首尾必留
+    cap = int(getattr(cfg, "nav_max_points", 120) or 120)
+    pts = rows
+    if len(rows) > cap > 2:
+        step = int(np.ceil(len(rows) / cap))
+        pts = rows[::step] + [rows[-1]] if rows[-1] not in rows[::step] else rows[::step]
+    return {"points": pts, "stats": st, "horizon": int(horizon)}
+
+
+def run_backtest(cfg: Config, sigma: dict | None = None) -> dict:
+    """对已积累的历史快照做多周期 IC + 分位 + 多头超额 + 组合净值检验。
+
+    sigma: {code: 年化波动率}（fetch_pool_kline_stats 的 vol_map）。给了就用逐票真实
+           波动率算冲击成本；没给（只跑 `backtest` 命令 / 旧入口）用默认日波动 2.2%。
+    """
     h = load_history(cfg)
     if h.empty or h["date"].nunique() < 3:
         return {"ok": False, "days": int(h["date"].nunique()) if not h.empty else 0}
@@ -277,6 +429,28 @@ def run_backtest(cfg: Config) -> dict:
     cost = float(cfg.bt_cost_per_side)
     cost_levels = tuple(getattr(cfg, "bt_cost_levels", (0.0, cost)))
     all_dates = sorted(h["date"].dropna().unique())
+    w_by_day: dict = {}          # 每日持仓权重 → 组合净值曲线
+    last_sel = pd.DataFrame()    # 最新一日持仓 → 容量/资金量阶梯
+    # 持仓与 horizon 无关（每日按榜单调仓），单独一遍取：即使 fwd_20 还没攒够，
+    # 净值曲线也能先画出来（点数随历史增加）。
+    for day, grp in h.groupby("date"):
+        g = grp.dropna(subset=["score_use"])
+        if len(g) < 50:
+            continue
+        sel_d = select_top(g.sort_values("score_use", ascending=False)
+                           .assign(score_adj=g["score_use"]), cfg)
+        if sel_d.empty:
+            continue
+        w_d = target_weights(sel_d, cfg)
+        # 键统一成 YYYYMMDD 字符串：day 可能是 Timestamp / int（history 解析口径不一），
+        # 面板索引是字符串，不归一就会在净值计算里 KeyError。
+        w_by_day[str(day).replace("-", "")[:8]] = pd.DataFrame({
+            "code": sel_d["code"].astype(str).str.zfill(6).to_numpy(),
+            "weight": w_d.to_numpy(dtype=float),
+            "amt20": pd.to_numeric(sel_d["amt20"], errors="coerce").to_numpy()
+            if "amt20" in sel_d.columns else np.nan,
+        })
+        last_sel = sel_d.assign(weight=w_d.to_numpy())
 
     per: dict[int, dict] = {}
     bench_label = benchmark.benchmark_label(cfg)
@@ -311,6 +485,13 @@ def run_backtest(cfg: Config) -> dict:
             fw = pd.to_numeric(sel[fwd], errors="coerce")
             port = float((w * fw.fillna(0.0)).sum()) if len(sel) else np.nan
             cash = float(max(0.0, 1.0 - w.sum()))
+            # 分档成本（P2-9）：当日这份持仓在 bt_aum 资金量下的**往返**成本。
+            # fixed 模式回退旧的单边固定值（往返 = 2×单边），口径与历史报告一致。
+            if str(getattr(cfg, "bt_cost_mode", "tiered")).lower() == "tiered":
+                c_rt = float(cost_mod.portfolio_cost(
+                    sel.assign(weight=w.to_numpy()), cfg, sigma=sigma)["rt_frac"])
+            else:
+                c_rt = 2.0 * cost
             # P0-3 基准：中证500（或 中证全指 / 300500 各半）。指数缺失的日期回退池等权并计数。
             b = None
             if bseries is not None:
@@ -319,12 +500,12 @@ def run_backtest(cfg: Config) -> dict:
                 b = bench_pool
                 pool_days += 1
             rows.append({"day": day, "top": top, "bottom": bot, "spread": spread,
-                         "spread_net": spread - 2 * cost if pd.notna(spread) else np.nan,
+                         "spread_net": spread - c_rt if pd.notna(spread) else np.nan,
                          "bench": b, "bench_pool": bench_pool,
                          "port": port,
                          "excess": (port - b) if pd.notna(port) else np.nan,
                          "q5_excess": (top - b) if pd.notna(top) else np.nan,
-                         "cash": cash, "names": len(sel)})
+                         "cash": cash, "names": len(sel), "cost_rt": c_rt})
             if g["score_use"].nunique() > 3:
                 ics.append(g["score_use"].corr(g[fwd], method="spearman"))
             q5_sets.append(set(g.loc[g["q5"] == 5, "code"].astype(str)))
@@ -369,7 +550,7 @@ def run_backtest(cfg: Config) -> dict:
             # 主指标：行业上限 + 单票 3% 的真实组合相对指数基准的超额
             "port_mean": float(res["port"].mean()),
             "excess_mean": excess,
-            "excess_net": excess - 2 * cost,
+            "excess_net": excess - float(pd.to_numeric(res["cost_rt"], errors="coerce").mean()),
             "q5_excess_mean": float(res["q5_excess"].mean()),
             "cash_mean": float(res["cash"].mean()),
             "port_names": float(res["names"].mean()),
@@ -388,6 +569,8 @@ def run_backtest(cfg: Config) -> dict:
             "hit_rate": float((res["spread"] > 0).mean()),
             "excess_hit": float((res["excess"] > 0).mean()),
             "port_hit": float((res["excess"] > 0).mean()),
+            "cost_rt": float(pd.to_numeric(res["cost_rt"], errors="coerce").mean()),
+            "cost_rt_bp": float(pd.to_numeric(res["cost_rt"], errors="coerce").mean()) * 1e4,
         }
 
     if not per:
@@ -402,7 +585,12 @@ def run_backtest(cfg: Config) -> dict:
         "horizons": {str(k): v for k, v in per.items()},
         "main_horizon": main_n,
         "per_factor_ic": per_factor_ic(h),
-        "cost_per_side": cost,
+        "cost_per_side": cost,           # 兼容字段：单边成本（tiered 口径取往返的一半）
+        "cost_mode": str(getattr(cfg, "bt_cost_mode", "tiered")),
+        "cost_per_side_eff": main.get("cost_rt", 2 * cost) / 2.0,
+        "cost_rt": main.get("cost_rt", 2 * cost),
+        "cost_rt_bp": main.get("cost_rt_bp", 2 * cost * 1e4),
+        # 固定 bp 阶梯（历史可对比）：往返成本 = 2×单边
         "cost_levels": [{"cost": c, "excess_net": main["excess_mean"] - 2 * c}
                         for c in cost_levels],
         "score_src": score_src,
@@ -432,5 +620,31 @@ def run_backtest(cfg: Config) -> dict:
         out.update(attribution_block(latest, cfg))
     except Exception:
         pass
+
+    # ---- P2-9 成本与容量（按最新一日持仓、配置资金量）----
+    try:
+        if len(last_sel):
+            pc = cost_mod.portfolio_cost(last_sel, cfg, sigma=sigma)
+            out["cost"] = {
+                "mode": pc["mode"], "aum": pc["aum"],
+                "rt_bp": pc["rt_bp"], "fee_rt_bp": pc["fee_rt_bp"],
+                "impact_rt_bp": pc["impact_rt_bp"],
+                "capacity_10adv": pc["capacity_10adv"],
+                "capacity_20adv": pc["capacity_20adv"],
+                "notes": pc["notes"],
+            }
+            out["cost_aum_levels"] = cost_mod.aum_ladder(
+                last_sel, cfg, sigma=sigma, excess_mean=main["excess_mean"])
+    except Exception as e:
+        out.setdefault("cost_warn", f"{type(e).__name__}: {e}")
+
+    # ---- P2-10 组合净值曲线 + 回撤（20 日重叠持仓，含指数基准）----
+    try:
+        nav = overlapping_nav(w_by_day, panel, cfg, horizon=main_n, sigma=sigma)
+        if nav:
+            out["nav"] = nav
+    except Exception as e:
+        out.setdefault("nav_warn", f"{type(e).__name__}: {e}")
+
     out["health"] = _health(out, cfg)
     return out

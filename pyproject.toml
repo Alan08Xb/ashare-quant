@@ -9,12 +9,14 @@ description = "A股多因子科学选股工具（GitHub Actions 每日自动运�
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+# 版本口径（P3-12）：真实部署用 requirements.lock（逐项 ==），这里是可安装区间，
+# 上限收窄到"实测通过的主版本"，避免 pip install . 时静默升到未验证的 pandas 4 / numpy 3。
 dependencies = [
-    "pandas>=2.0",
-    "numpy>=1.24",
-    "requests>=2.31",
-    "baostock>=0.8.9",
-    "scipy>=1.10",  # 回测 spearman 相关（backtest.py）
+    "pandas>=3.1,<3.2",
+    "numpy>=2.5,<3",
+    "requests>=2.34,<3",
+    "baostock>=0.9.4,<0.10",
+    "scipy>=1.18,<2",  # 回测 spearman 相关（backtest.py）
 ]
 
 [project.scripts]

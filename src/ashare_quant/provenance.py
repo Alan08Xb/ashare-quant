@@ -1,0 +1,149 @@
+"""环境 / 输入 / 输出指纹（P3-12，2026-12）：让"同一输入必得同一榜单"可验证。
+
+为什么需要：
+  1) pyproject 只写 `pandas>=2.0`，Actions 每次 `pip install .` 解析到当时最新版——
+     pandas 3.x 的 copy-on-write / qcut / merge_asof 行为与 2.x 不同，靠运气复现；
+  2) NAS 与 Actions 是两台机器（不同 python 小版本、不同库），同一份 snapshot 算出
+     不同的分数时，没有指纹就无法判断"是代码变了、依赖变了，还是数据变了"；
+  3) 归档 hash 是事后审计的唯一抓手：给定 day 目录，能证明当时的榜单是从那份输入
+     算出来的。
+
+四个指纹：
+  env     → python / numpy / pandas / scipy / 平台 / git commit（本机与云端对齐用）
+  cfg     → 影响分数的参数（权重、中性化、top_n、行业上限、benchmark…）
+  input   → 规范化后的 snapshot（按 code 排序、浮点 6 位、列序固定）sha256
+  output  → top 榜单（code + score_adj + rank）sha256
+
+**诚实边界**：能验证的是"同一 snapshot.csv + 同一代码/依赖 → 同一榜单"；
+"同一原始行情 → 同一 snapshot" 只能靠 pin + 指纹记录，无法事后重算。
+AI 解读文字不参与 hash（模型输出不确定）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
+from functools import lru_cache
+
+import pandas as pd
+
+# 影响横截面排序的参数（改动即视为换模型，榜单不可与旧报告混算）
+CFG_KEYS = (
+    "w_value", "w_quality", "w_momentum", "w_lowvol", "w_liquidity",
+    "w_margin", "w_holder", "merge_lowrisk", "size_neutral", "rank_normalize",
+    "industry_neutral", "winsor_sigma", "top_n", "industry_cap_ratio",
+    "industry_cap_min", "max_weight", "benchmark", "vol_days",
+    "momentum_window", "momentum_reverse_win", "momentum_reverse_weight",
+    "min_turnover20", "max_turnover20", "exclude_volatile", "vol_cap",
+    "risk_penalty", "fund_bonus_new", "industry_bonus",
+)
+
+
+@lru_cache(maxsize=1)
+def code_sha() -> str:
+    """git commit（短 sha，带 -dirty 标记）。非 git 环境返回空串，不报错。"""
+    try:
+        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode != 0 or not out.stdout.strip():
+            return ""
+        sha = out.stdout.strip()
+        try:
+            st = subprocess.run(["git", "status", "--porcelain"],
+                                capture_output=True, text=True, timeout=5)
+            if st.stdout.strip():
+                sha += "-dirty"
+        except Exception:
+            pass
+        return sha
+    except Exception:
+        return ""
+
+
+def env_fingerprint() -> dict:
+    """解释器 + 关键库版本 + 平台 + git commit。缺库不报错。"""
+    fp = {
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "numpy": getattr(__import__("numpy"), "__version__", ""),
+        "pandas": pd.__version__,
+        "platform": platform.platform(terse=True),
+    }
+    for mod in ("scipy", "requests"):
+        try:
+            fp[mod] = __import__(mod).__version__
+        except Exception:
+            pass
+    sha = code_sha()
+    if sha:
+        fp["code_sha"] = sha
+    return fp
+
+
+def cfg_fingerprint(cfg) -> str:
+    """影响排序的参数 → sha256（前 12 位）。缺字段跳过，保证老配置不报错。"""
+    vals = {}
+    for k in CFG_KEYS:
+        v = getattr(cfg, k, None)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            vals[k] = round(float(v), 8)
+        elif v is not None:
+            vals[k] = str(v)
+    blob = json.dumps(vals, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+
+def canonical_hash(df: pd.DataFrame, cols: list[str] | None = None,
+                   keys: tuple[str, ...] = ("code",)) -> str:
+    """规范化数据帧 → sha256。
+
+    规范化三件事，保证"同内容同 hash"，不受行序 / 浮点尾数 / 换行影响：
+      1) 只取指定列（缺失列自动跳过）；
+      2) 按 keys 稳定排序；
+      3) 浮点统一保留 6 位（%.6f），NaN 视作空串。
+    """
+    if df is None or len(df) == 0:
+        return ""
+    use = [c for c in (cols or df.columns.tolist()) if c in df.columns]
+    if not use:
+        return ""
+    d = df[use].copy()
+    for k in keys:
+        if k in d.columns:
+            d[k] = d[k].astype(str).str.zfill(6)
+    # 不做类型强转：float_format 只作用于浮点列，code/name 等保持原样
+    sort_keys = [k for k in keys if k in d.columns] or use
+    d = d.sort_values(sort_keys, kind="mergesort")
+    csv = d.to_csv(index=False, float_format="%.6f", na_rep="")
+    return hashlib.sha256(csv.encode("utf-8")).hexdigest()
+
+
+def file_hash(path: str) -> str:
+    """单文件 sha256（归档产物自证用）。文件不存在返回空串。"""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def provenance_block(cfg, snapshot: pd.DataFrame | None = None,
+                     top: pd.DataFrame | None = None) -> dict:
+    """一次算齐 env / cfg / input / output 四个指纹（写 meta 与 manifest）。"""
+    out = {"env": env_fingerprint(), "cfg_hash": cfg_fingerprint(cfg)}
+    if snapshot is not None and not snapshot.empty:
+        cols = ["code", "price", "pe", "pb", "roe", "debt", "np_yoy",
+                "mktcap", "floatcap", "amount", "amt20", "turnover20",
+                "ret_120", "ret_20", "score"]
+        out["input_hash"] = canonical_hash(snapshot, cols)
+        out["input_rows"] = int(len(snapshot))
+    if top is not None and not top.empty:
+        out["output_hash"] = canonical_hash(top, ["code", "score_adj", "rank"])
+        out["output_n"] = int(len(top))
+    return out

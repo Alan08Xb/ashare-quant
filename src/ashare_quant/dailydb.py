@@ -111,7 +111,8 @@ def mark_status(cfg, date: str, status: str, source: str, meta: dict, universe: 
 
 def save_day(cfg, date: str, *, snapshot: pd.DataFrame,
              top: pd.DataFrame, deep: pd.DataFrame | None,
-             meta: dict, backtest: dict) -> None:
+             meta: dict, backtest: dict,
+             quality: dict | None = None) -> None:
     """拉取任务把当日结果全部落盘（含 manifest status=success）。
 
     snapshot 只存 history.SNAPSHOT_COLS 里的因子输入列（2026-12-09 修）：旧实现
@@ -130,6 +131,13 @@ def save_day(cfg, date: str, *, snapshot: pd.DataFrame,
         json.dump(meta, f, ensure_ascii=False, indent=2)
     with open(os.path.join(d, "backtest.json"), "w", encoding="utf-8") as f:
         json.dump(backtest, f, ensure_ascii=False, indent=2)
+    # 数据质量日报明细（P3-11）：与 meta/backtest 同级，供页面与排查用
+    if quality:
+        try:
+            from . import quality as quality_mod
+            quality_mod.save_day(cfg, date, quality)
+        except Exception:
+            pass
     mark_status(cfg, date, "success", "eastmoney", meta, meta.get("universe", ""))
 
 

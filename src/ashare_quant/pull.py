@@ -128,6 +128,20 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         _mark_failed_unless_success(cfg, day)
         return 2
 
+    # 3.5) 数据质量日报（P3-11）：必须在 clean_universe **之前**跑原始快照——
+    # 清洗会整行剔掉停牌/亏损/低成交额，清洗后的池子查不出上游口径变化。
+    qdiag: dict = {}
+    if getattr(cfg, "quality_enabled", True):
+        try:
+            from . import quality
+            qdiag = quality.diagnose(cfg, snap, day)
+            quality.record(cfg, day, qdiag)
+            print(f"      {quality.summary_line(qdiag)}")
+            for w in (qdiag.get("warns") or []):
+                print(f"      !! 数据质量：{w}", file=sys.stderr)
+        except Exception as e:
+            print(f"      !! 数据质量检查失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
+
     # 4) 清洗 + 波动率
     uni = clean_universe(snap, cfg)
     print(f"[pull] 清洗：{industry_stats(uni)}")
@@ -211,8 +225,29 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     hp = history.save_all(cfg, day, first_pass, deep_arch, snap, wfp)
     print(f"      历史归档：{len(hp)} 个文件（快照/深检/价格面板，wfp={wfp}）")
 
-    # 8) 回测（在 NAS 侧用本地积累的 history 计算）
-    bt = run_backtest(cfg)
+    # 8) 回测（在 NAS 侧用本地积累的 history 计算；vol_map 传给成本模型做逐票冲击）
+    bt = run_backtest(cfg, sigma=vol_map)
+
+    # 8.5) paper 台账（P3-13）：先结算到期批次，再把当日榜单写死入账（不可变）。
+    # 写入放在 NAS 拉取侧：这里同时有 history 面板（结算价）与 git 仓库（提交）。
+    from . import paper, provenance
+    paper_stats: dict = {}
+    prov = {}
+    try:
+        prov = provenance.provenance_block(cfg, first_pass, top)
+        n_set = paper.settle(cfg, day)
+        n_new = paper.record_day(cfg, day, top, wfp=wfp,
+                                 code_sha=(prov.get("env") or {}).get("code_sha", ""),
+                                 input_hash=prov.get("input_hash", ""),
+                                 output_hash=prov.get("output_hash", ""))
+        paper_stats = paper.write_stats(cfg)
+        if n_new:
+            print(f"      台账：入账 {n_new} 条（{day}）")
+        if n_set:
+            print(f"      台账：结算 {n_set} 条到期记录")
+        print(f"      {paper.summary_line(paper_stats)}")
+    except Exception as e:
+        print(f"      !! paper 台账失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
 
     # 9) 元信息
     meta = {
@@ -241,6 +276,14 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     except Exception:
         pass
     meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    if qdiag:
+        meta["data_quality"] = {"verdict": qdiag.get("verdict"),
+                                 "warns": qdiag.get("warns") or [],
+                                 "metrics": qdiag.get("metrics") or {}}
+    if paper_stats:
+        meta["paper"] = paper_stats
+    if prov:
+        meta["provenance"] = prov
     if cov_turn < 0.9 * len(uni):
         print(f"!! K线覆盖率 {meta['kline_coverage']:.0%} < 90%："
               f"turnover20/ret_120 缺失部分按中性处理，流动性约束与动量因子不完整",
@@ -259,7 +302,7 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
 
     # 10) 全部落盘 + manifest=success；仓库瘦身：只保留当日 dailydb
     dailydb.save_day(cfg, day, snapshot=first_pass, top=top,
-                     deep=deep_disp, meta=meta, backtest=bt)
+                     deep=deep_disp, meta=meta, backtest=bt, quality=qdiag)
     dailydb.prune_old(cfg, day)
     print(f"[pull] ✅ 数据仓库已更新：data/dailydb/{day}/ "
           f"(top {len(top)} / deep {len(deep_disp)} / 用时 {time.time()-t0:.0f}s)")

@@ -27,8 +27,12 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 安装依赖
-        run: pip install .
+      - name: 安装依赖（锁定版本，保证同一输入必得同一榜单）
+        # requirements.lock 逐项 ==；--no-deps 防止 pip 顺手把 pandas/numpy 升上去。
+        # 升级走：改 lock → pytest → scripts/verify_repro.py 比对归档榜单。
+        run: |
+          pip install -r requirements.lock
+          pip install --no-deps .
 
       - name: 运行选股（生成报告供推送，结果不提交到仓库）
         env:
@@ -73,7 +77,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/ data/static/ 2>/dev/null || true
+          git add docs/ data/static/ data/paper/ 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "今天没有变化，跳过提交"; exit 0
           fi

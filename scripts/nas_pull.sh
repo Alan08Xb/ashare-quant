@@ -83,7 +83,8 @@ if [ "$DISPATCH_ONLY" -eq 0 ] && [ "$PULL_RC" -eq 0 ]; then
   git config user.email "nas@localhost" >/dev/null 2>&1
   git "${GIT_HTTP[@]}" fetch origin "$BRANCH" >/dev/null 2>&1 || true
   # 目录可能不存在（首次运行/被清理），逐个 add，避免 pathspec 报错导致整条 add 失效
-  for p in data/dailydb data/static; do
+  # data/paper：paper 台账（每日榜单入账 + 到期结算），写后不改，必须随仓库提交
+  for p in data/dailydb data/static data/paper; do
     [ -e "$p" ] && git add -A "$p"
   done
   if ! git diff --cached --quiet; then

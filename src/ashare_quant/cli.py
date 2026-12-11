@@ -88,6 +88,19 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         print("!! 未取到数据，可能非交易日或接口异常。", file=sys.stderr)
         sys.exit(2)
 
+    # 数据质量日报（P3-11）：在**清洗前**的原始快照上做（清洗后停牌/亏损恒为 0）。
+    qdiag: dict = {}
+    if getattr(cfg, "quality_enabled", True):
+        try:
+            from . import quality
+            qdiag = quality.diagnose(cfg, snap, day)
+            quality.record(cfg, day, qdiag)
+            print(f"      {quality.summary_line(qdiag)}")
+            for w in (qdiag.get("warns") or []):
+                print(f"      !! 数据质量：{w}", file=sys.stderr)
+        except Exception as e:
+            print(f"      !! 数据质量检查失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
+
     # ---- 静态基本面库：东财通时全市场落盘；东财挂(新浪源)时回填慢变因子 ----
     # 行业/ROE/毛利率/净利/上市日 是季度级慢变数据。东财通时把全市场这些列存盘，
     # 东财故障日(新浪源)读回补全，让 quality 因子与 industry_bonus 在降级路径照样
@@ -329,7 +342,28 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     wfp = weight_fingerprint(cfg)
     hp = history.save_all(cfg, day, first_pass, deep_archive_frame(cand, deep), snap, wfp)
     print(f"[5/6] 回测 + 归档（{len(hp)} 个历史文件，wfp={wfp}）...")
-    bt = run_backtest(cfg)
+    bt = run_backtest(cfg, sigma=vol_map)
+    # paper 台账：先结算到期批次，再入账当日榜单（degraded 榜单不入账，避免污染样本外记录）
+    from . import paper, provenance
+    paper_stats: dict = {}
+    prov: dict = {}
+    try:
+        prov = provenance.provenance_block(cfg, first_pass, top)
+        if source == "eastmoney":
+            n_set = paper.settle(cfg, day)
+            paper.record_day(cfg, day, top, wfp=wfp,
+                             code_sha=(prov.get("env") or {}).get("code_sha", ""),
+                             input_hash=prov.get("input_hash", ""),
+                             output_hash=prov.get("output_hash", ""))
+        else:
+            n_set = paper.settle(cfg, day)
+            print("      台账：降级榜单不入账（只结算历史批次）", file=sys.stderr)
+        if n_set:
+            print(f"      台账：结算 {n_set} 条到期记录")
+        paper_stats = paper.write_stats(cfg)
+        print(f"      {paper.summary_line(paper_stats)}")
+    except Exception as e:
+        print(f"      !! paper 台账失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
     meta = {
         "source": source,                 # 当日数据源：eastmoney=字段齐全 / sina=baostock 二次筛选补齐
         "universe": industry_stats(uni),
@@ -357,6 +391,14 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     except Exception:
         pass
     meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    if qdiag:
+        meta["data_quality"] = {"verdict": qdiag.get("verdict"),
+                                 "warns": qdiag.get("warns") or [],
+                                 "metrics": qdiag.get("metrics") or {}}
+    if paper_stats:
+        meta["paper"] = paper_stats
+    if prov:
+        meta["provenance"] = prov
     try:
         rd = pd.to_datetime(uni.get("report_date"), errors="coerce").dropna()
         if len(rd):
@@ -482,6 +524,22 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
                                deep.to_dict(orient="records") if not deep.empty else [], meta)
         if ai_text:
             write_ai_report(cfg, ai_text)
+    # 台账（云端侧）：结算到期批次 + 当日榜单补入账（NAS 已入账则自动跳过，幂等）
+    try:
+        from . import paper, provenance
+        n_set = paper.settle(cfg, day)
+        if not meta.get("degraded"):
+            paper.record_day(cfg, day, top, wfp=meta.get("wfp", ""))
+        else:
+            print("      台账：降级榜单不入账（只结算历史批次）", file=sys.stderr)
+        if n_set:
+            print(f"      台账：结算 {n_set} 条到期记录")
+        meta["paper"] = paper.write_stats(cfg)
+        if not meta.get("provenance"):
+            meta["provenance"] = provenance.provenance_block(cfg, None, top)
+        print(f"      {paper.summary_line(meta['paper'])}")
+    except Exception as e:
+        print(f"      !! paper 台账失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
     paths = write_reports(top, meta, bt, cfg, deep, ai_text)
     print("      报告已写入：")
     for k, p in paths.items():
@@ -602,6 +660,22 @@ def _print_backtest(bt: dict, cfg: Config) -> None:
     cmp_txt = cmp_line({}, bt)
     if cmp_txt:
         print(f"  对照（同一组合只换基准，主周期 {bt.get('main_horizon')}日）：{cmp_txt}")
+    # 成本与容量（P2-9）：真实费用 + 平方根冲击，按配置资金量算往返成本
+    c = bt.get("cost") or {}
+    if c:
+        cap = c.get("capacity_10adv")
+        cap_s = f" | 容量(10%ADV) {cap / 1e8:.2f}亿" if isinstance(cap, (int, float)) and cap == cap else ""
+        print(f"  成本（{c.get('mode')} · 资金 {c.get('aum', 0) / 1e4:.0f}万）：往返 {c.get('rt_bp', float('nan')):.1f}bp "
+              f"= 费用 {c.get('fee_rt_bp', float('nan')):.1f}bp + 冲击 {c.get('impact_rt_bp', float('nan')):.1f}bp{cap_s}")
+    # 净值曲线（P2-10）：20 日重叠持仓
+    nav = (bt.get("nav") or {}).get("stats") or {}
+    if nav and nav.get("port_net"):
+        p2 = nav["port_net"]
+        b = nav.get("bench") or {}
+        print(f"  净值（{nav.get('days')} 个交易日 {nav.get('start')}~{nav.get('end')}，"
+              f"单批持 {(bt.get('nav') or {}).get('horizon')} 日）："
+              f"组合 {p2['total']:+.2%}（扣成本）/ 基准 {b.get('total', float('nan')):+.2%} "
+              f"| 最大回撤 {p2['max_dd']:+.1%} vs 基准 {b.get('max_dd', float('nan')):+.1%}")
     # 单因子 IC 分解：识别帮倒忙的因子
     pf = bt.get("per_factor_ic") or {}
     if pf:
@@ -675,6 +749,7 @@ def main() -> None:
     sub.add_parser("history", help="列出历史天数")
     sub.add_parser("backtest", help="只跑自我检验")
     sub.add_parser("deepbt", help="回测深检规则(筹码/形态/买点)历史命中率")
+    sub.add_parser("paper", help="结算 paper 台账并打印样本外成绩")
     sub.add_parser("ai", help="对已有 latest.json 重新生成 AI 解读")
     sub.add_parser("feishu", help="把已有 latest.json 结果推送到飞书机器人")
     sp = sub.add_parser("nav", help="单股近一年净值")
@@ -703,6 +778,14 @@ def main() -> None:
             print(f"历史不足（{bt.get('days',0)} 天），继续每日运行即可积累。")
     elif args.cmd == "deepbt":
         _deep_backtest(cfg)
+    elif args.cmd == "paper":
+        from . import paper
+        n = paper.settle(cfg)
+        s = paper.write_stats(cfg)
+        print(f"结算新增 {n} 条；{paper.summary_line(s)}")
+        print(f"入账 {int(s.get('recorded_days') or 0)} 批 / 已结算 "
+              f"{int(s.get('settled_days') or 0)} 批 / 待结算 {int(s.get('pending') or 0)} 批"
+              f" / 下一结算日 {s.get('next_settle') or '—'}")
     elif args.cmd == "nav":
         _nav(args.code)
 

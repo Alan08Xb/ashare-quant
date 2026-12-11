@@ -399,6 +399,46 @@ class Config:
         self.health_min_days: int = _env("HEALTH_MIN_DAYS", 20)
         self.health_hit_warn: float = _env("HEALTH_HIT_WARN", 0.45)
 
+        # ---- 交易成本模型（P2-9，2026-12）----
+        # 旧的固定 bt_cost_per_side=15bp/边 与真实费用差 3 倍（见 cost.py 头注释）。
+        # tiered = 真实费用(佣金万2.5含最低5元 + 过户0.001% + 经手0.00341% + 印花税0.05%卖出)
+        #          + 平方根冲击 k·σ·sqrt(交易额/20日均额)，逐票分档后按权重加权。
+        # fixed  = 完全沿用旧口径（对照组/回退用）。
+        self.bt_cost_mode: str = _env("BT_COST_MODE", "tiered")
+        self.bt_aum: float = _env("BT_AUM", 1e5)                # 组合资金量(元)，默认 10 万
+        self.bt_commission_bp: float = _env("BT_COMMISSION_BP", 2.5)   # 佣金 万2.5/边
+        self.bt_min_commission: float = _env("BT_MIN_COMMISSION", 5.0)  # 最低佣金 5 元/笔
+        self.bt_transfer_bp: float = _env("BT_TRANSFER_BP", 0.1)        # 过户费 0.001%/边
+        self.bt_handling_bp: float = _env("BT_HANDLING_BP", 0.34)       # 经手费 0.00341%/边
+        self.bt_stamp_bp: float = _env("BT_STAMP_BP", 5.0)              # 印花税 0.05%（仅卖出）
+        self.bt_impact_k: float = _env("BT_IMPACT_K", 1.0)              # 冲击成本系数
+        self.bt_adv_cap: float = _env("BT_ADV_CAP", 0.10)               # 容量：单票≤ADV×此值
+        # 资金量阶梯（元）：报告披露同一批持仓在不同资金量下的成本与净超额。
+        self.bt_aum_levels: tuple = (1e5, 1e6, 5e6, 2e7)
+        # 净值曲线：20 日重叠持仓的最大点数（抽样稀疏化，防止 HTML 过大）
+        self.nav_max_points: int = _env("NAV_MAX_POINTS", 120)
+
+        # ---- 数据质量日报（P3-11，2026-12）----
+        # 必须在 clean_universe **之前**的原始快照上做：清洗会把停牌/亏损/低成交额
+        # 整行剔掉，存档快照里 PE≤0 与停牌永远是 0 条（实测 2026-12-11），查不出问题。
+        self.quality_enabled: bool = _env("QUALITY_ENABLED", True)
+        self.quality_hist_rows: int = _env("QUALITY_HIST_ROWS", 5)   # 与近 N 日基线比
+        self.quality_row_tol: float = _env("QUALITY_ROW_TOL", 0.15)  # 行数波动容忍
+        self.quality_miss_jump_pp: float = _env("QUALITY_MISS_JUMP_PP", 5.0)  # 缺失率跃升(pp)
+        # 无价/零价占比上限：停牌常态 1-6%（2026-12-10 实测 341/5567=6.1%），
+        # 阈值设 15% —— 只有"整批价格缺失"才算数据不可用，否则每天都误报 fail。
+        self.quality_price_missing_max: float = _env("QUALITY_PRICE_MISSING_MAX", 0.15)
+        self.quality_pe_le0_max: float = _env("QUALITY_PE_LE0_MAX", 0.30)   # 亏损股占比上限
+        self.quality_median_jump: float = _env("QUALITY_MEDIAN_JUMP", 0.30) # 中位数字段突变
+
+        # ---- paper 台账（P3-13，2026-12）----
+        # 每日榜单写一条不可变记录，N 个交易日后结算：这是检验"这套东西有没有用"的
+        # 唯一样本外硬证据（回测是样本内，且只有 13 天）。
+        self.paper_enabled: bool = _env("PAPER_ENABLED", True)
+        self.paper_dir: str = os.environ.get("PAPER_DIR", os.path.join(".", "data", "paper"))
+        self.paper_horizon: int = _env("PAPER_HORIZON", 20)   # 结算持有期（交易日）
+
+
         # ---- 回测 / 历史 ----
         self.history_dir: str = os.path.join(".", "data", "history")
         self.report_dir: str = os.path.join(".", "reports")

@@ -177,6 +177,26 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
             + (f" · 对照 {cmp_txt}" if cmp_txt else ""))
     elif bt.get("days"):
         lines.append(f"**自我检验**：历史快照 {int(bt['days'])} 个交易日，继续积累中…")
+    # 成本口径 + 样本外台账：各一行（30KB 卡片上限，只放结论不放明细）
+    c = bt.get("cost") or {}
+    if c and isinstance(c.get("rt_bp"), (int, float)) and c["rt_bp"] == c["rt_bp"]:
+        cap = c.get("capacity_10adv")
+        cap_s = f" · 容量 {cap / 1e8:.2f}亿" if isinstance(cap, (int, float)) and cap == cap else ""
+        lines.append(f"**成本**：往返 {c['rt_bp']:.1f}bp（资金 {c.get('aum', 0) / 1e4:.0f}万 · "
+                     f"费用 {c.get('fee_rt_bp', float('nan')):.1f} + 冲击 "
+                     f"{c.get('impact_rt_bp', float('nan')):.1f}）{cap_s}")
+    ps = meta.get("paper") or {}
+    if ps:
+        if ps.get("ok"):
+            t = ps.get("excess_t")
+            t_s = f"{float(t):+.2f}" if isinstance(t, (int, float)) and t == t else "—"
+            lines.append(f"**样本外台账**：{ps.get('settled_days')} 批已结算 · 平均超额 "
+                         f"{_num(ps.get('excess_mean'), '{:+.2%}')} · 胜率 "
+                         f"{_num(ps.get('excess_hit'), '{:.0%}')} · t={t_s}")
+        elif ps.get("recorded_days"):
+            lines.append(f"**样本外台账**：已入账 {int(ps['recorded_days'])} 批，"
+                         f"满 {int(ps.get('horizon') or 0)} 个交易日后结算"
+                         f"（下一结算日 {ps.get('next_settle') or '—'}）")
     elements = [{"tag": "markdown", "content": "\n".join(lines)}]
 
     # ---- 选股结果表 ----
