@@ -45,8 +45,8 @@ jobs:
           AI_MODEL: ${{ secrets.AI_MODEL }}
           # NVIDIA 平台托管第三方模型（minimax 等）排队/生成慢，默认 90s 会 Read timed out
           AI_TIMEOUT: '300'
-          # 流式请求（默认开，代码内 AI_STREAM 缺省=True）：chunk 到达即续期，长生成不被整段超时；
-          # 排查兼容性问题时可临时 AI_STREAM=0 关掉走非流式。
+          # 流式请求：默认关（当前 NVIDIA 模型流式输出 JSON 不完整，实测 12-11）；
+          # 需开启时改 AI_STREAM=1（chunk 到达即续期，长生成不被整段超时）。
           AI_STREAM: '0'
           # 推理/长思考模型输出预算：终审 prompt 最长，8192 会被思考吃光导致 content 为空
           AI_MAX_TOKENS: '16384'

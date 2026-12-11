@@ -283,9 +283,10 @@ class Config:
         # "优质/一般"档位翻来覆去。AI 卡一致性优先于文采）
         self.ai_temperature: float = _env("AI_TEMPERATURE", 0.0)
         self.ai_timeout: int = _env("AI_TIMEOUT", 90)
-        # 流式请求（默认开）：SSE chunk 到达即续期，长生成不再被「300s 无首字节」整体
-        # Read timed out；总时长仍由 ai_timeout 兜底。个别不兼容服务可 AI_STREAM=0 关掉。
-        self.ai_stream: bool = _env("AI_STREAM", True)
+        # 流式请求：默认关。2026-12-11 实测：当前 NVIDIA 模型流式返回的 JSON 不完整
+        # （digest 两次解析失败），非流式一次成功——NVIDIA 这类推理型托管模型别开。
+        # 对 SSE 支持完好的服务可 AI_STREAM=1 打开（chunk 到达即续期，长生成不被整段超时）。
+        self.ai_stream: bool = _env("AI_STREAM", False)
         # 推理模型（deepseek-reasoner/nemotron-bolt 等）思考过程很长，max_tokens 太小
         # 会被思考吃光导致 content 为空——给足输出预算（默认 8192，可调 AI_MAX_TOKENS）。
         self.ai_max_tokens: int = _env("AI_MAX_TOKENS", 8192)
