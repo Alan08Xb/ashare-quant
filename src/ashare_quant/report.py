@@ -118,10 +118,25 @@ def _max_weight(meta: dict) -> float:
 
 
 def _bench_label(meta: dict, backtest: dict | None = None) -> str:
-    """基准展示名（新产物写在 meta/bt，旧产物回退中证全指）。"""
+    """基准展示名（新产物写在 meta/bt；旧产物按 meta.benchmark 键回退，再退默认基准）。"""
+    from .benchmark import BENCHMARKS, DEFAULT_BENCHMARK
     bt = backtest or {}
-    return str(bt.get("benchmark_label") or meta.get("benchmark_label")
-               or "中证全指")
+    key = str(meta.get("benchmark") or "").strip().lower()
+    fallback = BENCHMARKS.get(key, BENCHMARKS[DEFAULT_BENCHMARK])[0]
+    return str(bt.get("benchmark_label") or meta.get("benchmark_label") or fallback)
+
+
+def cmp_line(meta: dict, backtest: dict | None = None) -> str:
+    """对照基准一行：同一组合、同一批日，只换基准（沪深300/中证1000/中证全指）。"""
+    bt = backtest or {}
+    hz = bt.get("horizons") or {}
+    p = hz.get(str(bt.get("main_horizon"))) or {}
+    cmp = p.get("cmp_excess") or bt.get("cmp_excess") or {}
+    if not isinstance(cmp, dict) or not cmp:
+        return ""
+    parts = [f"{k} {v:+.2%}" for k, v in cmp.items()
+             if isinstance(v, (int, float)) and v == v]
+    return "／".join(parts)
 
 
 def _pit_line(meta: dict, backtest: dict | None = None) -> str:
@@ -209,6 +224,16 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
             f"历史天数越少越不具统计意义（健康度要求 ≥{bt.get('health_min_days', 20)} 天）。",
             "",
         ]
+        cmp_txt = cmp_line(meta, backtest)
+        if cmp_txt:
+            lines += [
+                f"> **对照（同一组合只换基准，主周期 {bt.get('main_horizon')}日）**：{cmp_txt}",
+                "> ",
+                "> 三个对照固定披露、不随行情挑选：打赢**沪深300**才算跑赢机构标准；"
+                "输给**中证1000**说明超额只是小盘 beta（本榜单多为中小盘，这条最该盯）；"
+                "**中证全指**是原口径，可和历史报告对比。",
+                "",
+            ]
     else:
         lines += [
             "## 自我检验",
@@ -336,6 +361,14 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
                 ai_text: str = "") -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     bt = backtest or {}
+    cmp_txt = cmp_line(meta, backtest)
+    cmp_html = ""
+    if cmp_txt:
+        cmp_html = (f'<p class="hint"><b>对照（同一组合只换基准，主周期 '
+                    f'{bt.get("main_horizon")}日）：</b>{cmp_txt}<br>'
+                    f'三个对照固定披露、不随行情挑选：打赢沪深300才算跑赢机构标准；'
+                    f'输给中证1000说明超额只是小盘 beta（本榜单多为中小盘，这条最该盯）；'
+                    f'中证全指为原口径，可与历史报告对比。</p>')
     bt_html = ""
     if bt.get("ok"):
             hz = bt.get("horizons", {})
@@ -356,6 +389,7 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
               </table>
               <p class="hint">组合超额 = 行业上限约束 + 单票 3% 的等权组合收益 − {_bench_label(meta, backtest)}（A股不能做空，看这个不看多空差）；
               财务字段按披露日 as-of 对齐（晚于快照日回溯上一期）；ICIR 非重叠采样防重叠窗口虚高。积累 60 个交易日后才有统计意义。</p>
+              {cmp_html}
             </div>"""
     else:
         bt_html = f"""

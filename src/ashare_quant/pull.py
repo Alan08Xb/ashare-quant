@@ -176,7 +176,7 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         uni = staticdb.merge_aux(uni, aux)
     except Exception as e:
         print(f"      !! 辅助因子合并失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
-    # P0 回测数据源：PIT 财务面板（按披露日回溯）+ 基准指数（中证全指）。
+    # P0 回测数据源：PIT 财务面板（按披露日回溯）+ 基准指数（默认中证500）。
     # 都有本地缓存、失败静默沿用旧库，绝不阻塞当日出榜。
     for _name, _fn in (("PIT 财务面板", lambda: pit.refresh(cfg)),
                        ("基准指数", lambda: benchmark.refresh(cfg))):

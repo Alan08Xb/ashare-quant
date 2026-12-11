@@ -1,9 +1,10 @@
-"""基准指数（P0）：中证全指 / 沪深300+中证500 各半，供回测算真实超额。
+"""基准指数（P0）：中证500 / 中证全指 / 沪深300+中证500 各半，供回测算真实超额。
 
 为什么换基准：原回测的「基准」是**打分池等权**——被清洗掉的 ST/次新/低成交额股
 天然是差股票，等权池本身就有正偏；拿策略组合减它，超额里混着「清洗规则」的贡献，
-不是选股 alpha。专业工具的基准是指数：中证全指 000985 覆盖全 A（含中小盘），
-和「全市场选股」的策略口径匹配；300/500 各半是可选的风格中性近似。
+不是选股 alpha。专业工具的基准是指数：默认中证500 000905（本策略榜单以中大盘为主，
+与「筛出 50 只能持有的票」的可比基准更接近）；中证全指 000985 覆盖全 A（含中小盘），
+适合看「全市场选股」口径；300/500 各半是可选的风格中性近似。
 
 实现：
   - 东财 push2his kline，指数 secid = 1.000985 / 1.000300 / 1.000905，fqt=0（价格指数）；
@@ -29,10 +30,21 @@ INDEX_FILE = "index_hist.csv"
 
 # key -> (展示名, [(指数代码, 权重)])
 BENCHMARKS: dict[str, tuple[str, list[tuple[str, float]]]] = {
+    "csi500": ("中证500", [("000905", 1.0)]),
+    "csi300": ("沪深300", [("000300", 1.0)]),
+    "csi1000": ("中证1000", [("000852", 1.0)]),
     "csi_all": ("中证全指", [("000985", 1.0)]),
     "300500": ("沪深300/中证500各半", [("000300", 0.5), ("000905", 0.5)]),
     "pool": ("打分池等权", []),
 }
+
+# 默认基准：中证500（2026-12-11 由中证全指改）；BENCHMARK=csi_all 可切回全指
+DEFAULT_BENCHMARK = "csi500"
+
+# 对照组：主基准之外**恒定披露**（防止"挑基准"/事后换口径刷超额）。
+# 大盘（沪深300）看能否打赢机构标准；同市值档（中证1000）看超额是不是纯小盘 beta；
+# 全市场（中证全指）保留原口径可与历史对比。缺数据的自动略过，不报错。
+COMPARE_KEYS: tuple[str, ...] = ("csi300", "csi1000", "csi_all")
 
 
 def index_path(cfg) -> str:
@@ -41,8 +53,8 @@ def index_path(cfg) -> str:
 
 def benchmark_label(cfg: Config | None = None, key: str | None = None) -> str:
     cfg = cfg or Config()
-    k = (key or cfg.benchmark or "csi_all").lower()
-    return BENCHMARKS.get(k, BENCHMARKS["csi_all"])[0]
+    k = (key or cfg.benchmark or DEFAULT_BENCHMARK).lower()
+    return BENCHMARKS.get(k, BENCHMARKS[DEFAULT_BENCHMARK])[0]
 
 
 def fetch_index_close(code: str, beg: str, end: str) -> pd.Series:
@@ -120,23 +132,12 @@ def refresh(cfg: Config, days: int = 500, force: bool = False) -> pd.DataFrame:
     return load_closes(cfg)
 
 
-def forward_returns(dates, n: int, cfg: Config | None = None):
-    """快照日序列上的基准前向收益。
+def _composite_forward(closes: pd.DataFrame, comps, idx: pd.DatetimeIndex,
+                       n: int) -> pd.Series | None:
+    """加权组合指数在快照日序列上的前向收益；缺的指数自动从权重里剔除并归一。
 
-    dates: 快照日（datetime 或 YYYYMMDD）；n: 前向快照日数（与 fwd_n 同口径）。
-    返回 (Series index=日期, float)，无指数数据时 (None, label)。
+    一个成分都取不到（本地没有该指数数据）时返回 None，让调用方明确知道缺数据。
     """
-    cfg = cfg or Config()
-    key = (cfg.benchmark or "csi_all").lower()
-    label, comps = BENCHMARKS.get(key, BENCHMARKS["csi_all"])
-    if not comps:
-        return None, label
-    closes = load_closes(cfg)
-    if closes.empty:
-        return None, label
-    idx = pd.DatetimeIndex(sorted({pd.Timestamp(d).normalize() for d in dates}))
-    if len(idx) == 0:
-        return None, label
     acc = pd.Series(0.0, index=idx, dtype=float)
     wsum = pd.Series(0.0, index=idx, dtype=float)
     for code, w in comps:
@@ -147,5 +148,56 @@ def forward_returns(dates, n: int, cfg: Config | None = None):
         ok = fwd.notna()
         acc.loc[ok] += w * fwd.loc[ok]
         wsum.loc[ok] += w
-    out = (acc / wsum).where(wsum > 0)
-    return out, label
+    if float(wsum.max()) <= 0:
+        return None
+    return (acc / wsum).where(wsum > 0)
+
+
+def _snapshot_index(dates) -> pd.DatetimeIndex:
+    """快照日 → 去重排序的 DatetimeIndex（无法解析的丢掉）。"""
+    idx = pd.DatetimeIndex(pd.to_datetime(list(dates), errors="coerce")).dropna()
+    return pd.DatetimeIndex(sorted(set(idx.normalize())))
+
+
+def forward_returns(dates, n: int, cfg: Config | None = None):
+    """快照日序列上的基准前向收益。
+
+    dates: 快照日（datetime 或 YYYYMMDD）；n: 前向快照日数（与 fwd_n 同口径）。
+    返回 (Series index=日期, float)，无指数数据时 (None, label)。
+    """
+    cfg = cfg or Config()
+    key = (cfg.benchmark or DEFAULT_BENCHMARK).lower()
+    label, comps = BENCHMARKS.get(key, BENCHMARKS[DEFAULT_BENCHMARK])
+    if not comps:
+        return None, label
+    closes = load_closes(cfg)
+    if closes.empty:
+        return None, label
+    idx = _snapshot_index(dates)
+    if len(idx) == 0:
+        return None, label
+    return _composite_forward(closes, comps, idx, n), label
+
+
+def forward_returns_map(dates, n: int, cfg: Config | None = None,
+                        keys=None) -> dict[str, tuple[pd.Series | None, str]]:
+    """主基准 + 对照组一次算完（只读一遍 index_hist）。
+
+    返回 {key: (series|None, 展示名)}；主基准排第一，其后是固定对照组。
+    """
+    cfg = cfg or Config()
+    main_key = (cfg.benchmark or DEFAULT_BENCHMARK).lower()
+    order = [main_key] + [k for k in (keys or COMPARE_KEYS)]
+    closes = load_closes(cfg)
+    idx = _snapshot_index(dates) if (dates is not None and len(dates) > 0) else pd.DatetimeIndex([])
+    out: dict[str, tuple[pd.Series | None, str]] = {}
+    for k in order:
+        k = (k or "").lower()
+        if k in out or k not in BENCHMARKS:
+            continue
+        label, comps = BENCHMARKS[k]
+        if not comps or closes.empty or len(idx) == 0:
+            out[k] = (None, label)
+            continue
+        out[k] = (_composite_forward(closes, comps, idx, n), label)
+    return out

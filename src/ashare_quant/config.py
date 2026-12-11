@@ -361,10 +361,10 @@ class Config:
         # 单票权重上限：等权 Top50 = 2%/只，本不触顶；但它保证小 Top（TOPN<34）与
         # 行业配额缩放后不会出现单票超配。上限之外的资金留现金（收益按 0 计）。
         self.max_weight: float = _env("MAX_WEIGHT", 0.03)
-        # 基准（P0）：csi_all=中证全指 000985（默认，覆盖全 A 含中小盘）；
-        # 300500=沪深300 与 中证500 各半（0.5/0.5 日频再平衡近似）；pool=旧口径
-        # （打分池等权），仅当指数数据缺失时自动回退。
-        self.benchmark: str = (os.environ.get("BENCHMARK") or "csi_all").strip().lower()
+        # 基准（P0）：csi500=中证500 000905（默认，与 Top50 中大盘持仓口径最接近）；
+        # csi_all=中证全指 000985（覆盖全 A 含中小盘）；300500=沪深300 与 中证500 各半；
+        # pool=旧口径（打分池等权），仅当指数数据缺失时自动回退。
+        self.benchmark: str = (os.environ.get("BENCHMARK") or "csi500").strip().lower()
 
         # ---- point-in-time 财务对齐（P0，2026-12）----
         # 回测按「notice_date ≤ 快照日」取当时已披露的财报；晚于快照日的自动回溯

@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 from ashare_quant.backtest import run_backtest
-from ashare_quant.benchmark import forward_returns
+from ashare_quant.benchmark import forward_returns, forward_returns_map
 from ashare_quant.config import Config
 from ashare_quant.core import select_top, target_weights
 from ashare_quant.pit import apply_asof, legal_deadline
@@ -118,13 +118,29 @@ def test_select_top_industry_cap():
 def test_benchmark_forward_shift(tmp_path):
     cfg = _cfg(tmp_path)
     dates = pd.bdate_range("2025-01-06", periods=4)
-    idx = pd.DataFrame([{"date": d.strftime("%Y%m%d"), "code": "000985",
+    idx = pd.DataFrame([{"date": d.strftime("%Y%m%d"), "code": "000905",
                          "close": 1000 * (1.01 ** i)} for i, d in enumerate(dates)])
     idx.to_csv(os.path.join(cfg.static_dir, "index_hist.csv"), index=False)
     s, label = forward_returns(dates, 1, cfg)
-    assert label == "中证全指"
+    assert label == "中证500"
     assert s.iloc[0] == pytest.approx(0.01)
     assert pd.isna(s.iloc[-1])
+    # 多基准一次算完：主基准排第一，其后是固定对照组（缺数据的给 None）
+    m = forward_returns_map(dates, 1, cfg)
+    assert list(m)[0] == "csi500"
+    assert set(m) == {"csi500", "csi300", "csi1000", "csi_all"}
+    s500 = m["csi500"][0]
+    assert isinstance(s500, pd.Series) and s500.iloc[0] == pytest.approx(0.01)
+    assert m["csi300"][0] is None and m["csi1000"][0] is None
+    # 显式切回中证全指仍可用（BENCHMARK=csi_all）
+    cfg2 = _cfg(tmp_path)
+    cfg2.benchmark = "csi_all"
+    idx2 = pd.DataFrame([{"date": d.strftime("%Y%m%d"), "code": "000985",
+                          "close": 2000 * (1.02 ** i)} for i, d in enumerate(dates)])
+    idx2.to_csv(os.path.join(cfg2.static_dir, "index_hist.csv"), index=False)
+    s2, label2 = forward_returns(dates, 1, cfg2)
+    assert label2 == "中证全指"
+    assert s2.iloc[0] == pytest.approx(0.02)
 
 
 def test_run_backtest_uses_pit_and_benchmark(tmp_path):
@@ -138,8 +154,13 @@ def test_run_backtest_uses_pit_and_benchmark(tmp_path):
          "bps": 10.0, "eps": 1.0}
         for i, c in enumerate(codes)])
     fin.to_csv(os.path.join(cfg.static_dir, "fin_hist.csv"), index=False)
-    idx = pd.DataFrame([{"date": d.replace("-", ""), "code": "000985",
-                         "close": 1000 * (1.005 ** k)} for k, d in enumerate(dates)])
+    idx = pd.DataFrame(
+        [{"date": d.replace("-", ""), "code": "000905",
+          "close": 1000 * (1.005 ** k)} for k, d in enumerate(dates)]
+        + [{"date": d.replace("-", ""), "code": "000300",
+            "close": 1000 * (1.01 ** k)} for k, d in enumerate(dates)]
+        + [{"date": d.replace("-", ""), "code": "000985",
+            "close": 1000 * (1.002 ** k)} for k, d in enumerate(dates)])
     idx.to_csv(os.path.join(cfg.static_dir, "index_hist.csv"), index=False)
     rows = []
     for k, d in enumerate(dates):
@@ -157,9 +178,42 @@ def test_run_backtest_uses_pit_and_benchmark(tmp_path):
     assert bt["ok"]
     assert bt["score_src"] == "pit"
     assert bt["pit"]["enabled"]
-    assert bt["benchmark"] == "csi_all"
-    assert bt["benchmark_label"] == "中证全指"
+    assert bt["benchmark"] == "csi500"
+    assert bt["benchmark_label"] == "中证500"
     h1 = bt["horizons"]["1"]
     assert h1["bench_pool_days"] == 0          # 指数可用，不回落池等权
     assert h1["bench_mean"] == pytest.approx(0.005)   # 指数日涨 0.5%
     assert h1["port_names"] <= 50
+    # 对照组：同一组合只换基准，缺数据的指数自动略过（本次无中证1000）
+    c1 = h1["cmp_excess"]
+    assert set(c1) == {"沪深300", "中证全指"}
+    assert c1["沪深300"] == pytest.approx(h1["port_mean"] - 0.01)
+    assert c1["中证全指"] == pytest.approx(h1["port_mean"] - 0.002)
+    # 顶层字段 = 主周期的对照组，便于报告/飞书直接读
+    assert bt["cmp_excess"] == bt["horizons"][str(bt["main_horizon"])]["cmp_excess"]
+
+
+def test_report_renders_benchmark_compare_line():
+    """对照基准必须出现在 md/HTML 报告里（主基准之外固定披露三档）。"""
+    from ashare_quant.report import cmp_line, render_html, render_markdown
+    top = pd.DataFrame([{
+        "rank": 1, "code": "600000", "name": "浦发银行", "price": 10.0, "pct": 1.0,
+        "ret_60": 5.0, "pe": 8.0, "pb": 1.0, "roe": 15.0, "np_yoy": 20.0,
+        "gross_margin": 30.0, "mktcap": 1e9, "floatcap": 8e8, "turnover": 2.0,
+        "score": 1.0, "score_adj": 1.2}])
+    cmp = {"沪深300": 0.004, "中证1000": -0.002, "中证全指": 0.006}
+    p20 = {"valid_days": 3, "top_mean": 0.01, "bottom_mean": 0.0, "spread_mean": 0.01,
+           "spread_net_mean": 0.007, "bench_mean": 0.005, "port_mean": 0.008,
+           "excess_mean": 0.003, "excess_net": 0.0, "q5_excess_mean": 0.002,
+           "cash_mean": 0.0, "port_names": 50.0, "bench_pool_days": 0, "turnover": 0.3,
+           "ic_mean": 0.05, "icir": 1.0, "icir_nonoverlap": 1.0, "t_stat": 1.5,
+           "n_nonoverlap": 3, "hit_rate": 0.6, "excess_hit": 0.6, "port_hit": 0.6,
+           "bench_label": "中证500", "cmp_excess": cmp,
+           "cmp_days": {k: 3 for k in cmp}}
+    bt = {"ok": True, "days": 60, "main_horizon": 20, "horizons": {"20": p20},
+          "benchmark_label": "中证500", "cmp_excess": cmp, "health_min_days": 20}
+    assert cmp_line({}, bt) == "沪深300 +0.40%／中证1000 -0.20%／中证全指 +0.60%"
+    assert "对照（同一组合只换基准" in render_markdown(top, {}, bt)
+    assert "沪深300 +0.40%" in render_html(top, {}, bt)
+    # 缺对照数据时不渲染残句
+    assert cmp_line({}, {"ok": True, "horizons": {"1": {"cmp_excess": {}}}}) == ""

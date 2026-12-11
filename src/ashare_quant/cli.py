@@ -25,6 +25,7 @@ from .config import Config
 from .core import apply_deep_adj, deep_archive_frame, deep_with_retry
 from . import dailydb
 from . import pull
+from . import benchmark
 from .deep import deep_check, enrich_income
 from .deep_bs import deep_check_from_baostock
 from .factors import (add_momentum_columns, annualized_vol, attribution_block,
@@ -35,7 +36,7 @@ from .fetch import (fetch_kline, fetch_kline_close, fetch_market_snapshot,
                     fetch_pool_kline_stats)
 from . import history
 from .history import list_available_days, load_deep_history, load_history
-from .report import write_reports
+from .report import cmp_line, write_reports
 from .staticdb import load_static, merge_aux, merge_static, save_static
 from .universe import clean_universe, industry_stats, listing_days
 
@@ -593,10 +594,14 @@ def _print_backtest(bt: dict, cfg: Config) -> None:
         net = p.get("spread_net_mean")
         net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
         print(f"  {n:>2}日 组合超额 {p.get('excess_mean', float('nan')):+.2%} "
-              f"(vs {bt.get('benchmark_label', '中证全指')}) | 分组差 {p['spread_mean']:+.2%}{net_s} "
+              f"(vs {bt.get('benchmark_label') or benchmark.benchmark_label(cfg)}) "
+              f"| 分组差 {p['spread_mean']:+.2%}{net_s} "
               f"| RankIC {p['ic_mean']:+.3f} | ICIR(非重叠) {p.get('icir_nonoverlap', float('nan')):+.2f} "
               f"(t={p.get('t_stat', float('nan')):+.2f}) | 多头占优 {p['hit_rate']:.0%} "
               f"| 换手 {p.get('turnover', float('nan')):.0%} | 样本 {p['valid_days']}天")
+    cmp_txt = cmp_line({}, bt)
+    if cmp_txt:
+        print(f"  对照（同一组合只换基准，主周期 {bt.get('main_horizon')}日）：{cmp_txt}")
     # 单因子 IC 分解：识别帮倒忙的因子
     pf = bt.get("per_factor_ic") or {}
     if pf:

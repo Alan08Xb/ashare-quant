@@ -167,11 +167,14 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
             lines.append(f"⚠️ **因子在拖后腿**：{reason}")
         elif status == "review":
             lines.append(f"ℹ️ {reason}")
+        cmp_txt = "／".join(f"{k} {v:+.2%}" for k, v in (bt.get("cmp_excess") or {}).items()
+                            if isinstance(v, (int, float)) and v == v)
         lines.append(
             f"**自我检验**：多头超额 {_num(bt.get('excess_mean'), '{:+.2%}')} "
-            f"(vs等权) · RankIC {_num(bt.get('ic_mean'), '{:+.3f}')} · "
+            f"(vs {bt.get('benchmark_label') or '指数'}) · RankIC {_num(bt.get('ic_mean'), '{:+.3f}')} · "
             f"ICIR(非重叠) {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('icir_nonoverlap'), '{:+.2f}')} · 多头占优 "
-            f"{_num(bt.get('hit_rate'), '{:.0%}')} · 换手 {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('turnover'), '{:.0%}')}")
+            f"{_num(bt.get('hit_rate'), '{:.0%}')} · 换手 {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('turnover'), '{:.0%}')}"
+            + (f" · 对照 {cmp_txt}" if cmp_txt else ""))
     elif bt.get("days"):
         lines.append(f"**自我检验**：历史快照 {int(bt['days'])} 个交易日，继续积累中…")
     elements = [{"tag": "markdown", "content": "\n".join(lines)}]

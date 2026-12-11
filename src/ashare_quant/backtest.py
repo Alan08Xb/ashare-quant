@@ -19,8 +19,8 @@
    价值/质量因子（pit.apply_asof）；原先只统计不纠正。
 6. **组合**：多头不再是"全池最高分五分之一"，而是行业上限 20% + 单票 3% 的真实
    组合（core.select_top + core.target_weights），不足 top_n 留现金。
-7. **基准**：默认中证全指 000985（benchmark.forward_returns），不再拿打分池等权当
-   基准——清洗规则本身带来正偏，池等权会低估超额。
+7. **基准**：默认中证500 000905（benchmark.forward_returns；BENCHMARK=csi_all 可切回
+   中证全指 000985），不再拿打分池等权当基准——清洗规则本身带来正偏，池等权会低估超额。
 
 同时：回测用**当前权重从 f_* 重算 score**（存档里 f_* 列齐全），而不是读存档的死列——
 权重一改，历史 score 就是旧口径的化石；重算后不同天的分数才可比。
@@ -280,13 +280,18 @@ def run_backtest(cfg: Config) -> dict:
 
     per: dict[int, dict] = {}
     bench_label = benchmark.benchmark_label(cfg)
+    main_key = (cfg.benchmark or benchmark.DEFAULT_BENCHMARK).lower()
     for n in HORIZONS:
         fwd = f"fwd_{n}"
         if fwd not in h.columns:
             continue
-        bseries, bench_label = benchmark.forward_returns(all_dates, n, cfg)
+        # 主基准 + 固定对照组一次算完（对照组恒定披露，避免"挑基准"抬超额）
+        bmap = benchmark.forward_returns_map(all_dates, n, cfg)
+        bseries, bench_label = bmap.get(main_key, (None, bench_label))
         if bseries is None:
             bench_label = "打分池等权（指数缺失回退）"
+        cmp_series = {label: s for k, (s, label) in bmap.items()
+                      if k != main_key and s is not None}
         pool_days = 0
         rows, ics, q5_sets = [], [], []
         for day, grp in h.groupby("date"):
@@ -306,14 +311,14 @@ def run_backtest(cfg: Config) -> dict:
             fw = pd.to_numeric(sel[fwd], errors="coerce")
             port = float((w * fw.fillna(0.0)).sum()) if len(sel) else np.nan
             cash = float(max(0.0, 1.0 - w.sum()))
-            # P0-3 基准：中证全指（或 300/500 各半）。指数缺失的日期回退池等权并计数。
+            # P0-3 基准：中证500（或 中证全指 / 300500 各半）。指数缺失的日期回退池等权并计数。
             b = None
             if bseries is not None:
                 b = bseries.get(pd.Timestamp(day))
             if b is None or pd.isna(b):
                 b = bench_pool
                 pool_days += 1
-            rows.append({"top": top, "bottom": bot, "spread": spread,
+            rows.append({"day": day, "top": top, "bottom": bot, "spread": spread,
                          "spread_net": spread - 2 * cost if pd.notna(spread) else np.nan,
                          "bench": b, "bench_pool": bench_pool,
                          "port": port,
@@ -339,6 +344,21 @@ def run_backtest(cfg: Config) -> dict:
             if a and b:
                 turns.append(1.0 - len(a & b) / max(len(a), len(b)))
         excess = float(res["excess"].mean())
+        # 对照组：同一组合、同一批日，只换基准指数（缺该指数数据的日期跳过）
+        cmp_excess: dict[str, float] = {}
+        cmp_days: dict[str, int] = {}
+        for label, s in cmp_series.items():
+            vals = []
+            for day, port in zip(res["day"], res["port"]):
+                if pd.isna(port):
+                    continue
+                b = s.get(pd.Timestamp(day))
+                if b is None or pd.isna(b):
+                    continue
+                vals.append(float(port) - float(b))
+            if vals:
+                cmp_excess[label] = float(np.mean(vals))
+                cmp_days[label] = len(vals)
         per[n] = {
             "valid_days": int(len(res)),
             "top_mean": float(res["top"].mean()),
@@ -355,6 +375,9 @@ def run_backtest(cfg: Config) -> dict:
             "port_names": float(res["names"].mean()),
             "bench_label": bench_label,
             "bench_pool_days": int(pool_days),
+            # 对照基准超额（沪深300/中证1000/中证全指，同一组合只换基准）
+            "cmp_excess": cmp_excess,
+            "cmp_days": cmp_days,
             "turnover": float(np.mean(turns)) if turns else float("nan"),
             "ic_mean": float(ic_all.mean()),
             "icir": float(ic_all.mean() / ic_all.std(ddof=0))
@@ -386,6 +409,8 @@ def run_backtest(cfg: Config) -> dict:
         "pit": pit_stats,
         "benchmark": cfg.benchmark,
         "benchmark_label": main.get("bench_label", bench_label),
+        "cmp_excess": main.get("cmp_excess", {}),
+        "cmp_days": main.get("cmp_days", {}),
         "wfp": weight_fingerprint(cfg),
         "fwd_src": "panel" if (panel is not None and not panel.empty) else "pool",
         "limit_excluded": (h.attrs or {}).get("limit_excluded", {}).get("excluded", 0),
