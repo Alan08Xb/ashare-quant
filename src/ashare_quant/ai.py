@@ -649,6 +649,7 @@ def digest(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
         except Exception as e:
             problems = [f"无法解析为 JSON（{type(e).__name__}）"]
             print(f"[ai] JSON 解析失败（第{attempt + 1}次）：{e}", file=sys.stderr)
+            print(f"[ai] 原文前600字: {text[:600]!r}", file=sys.stderr)
             continue
         problems = _bad_codes(obj, allow)
         if problems:
