@@ -480,36 +480,51 @@ def _digest_chars(text: str) -> int:
     return len(re.sub(r"\s+", "", text))
 
 
-def _schema(cfg: Config) -> str:
+def _schema1(cfg: Config) -> str:
     return (
         "严格输出 JSON（不要 markdown 代码块、不要任何解释文字），字段如下：\n"
         "{\n"
-        '  "verdict": "一句话：今天这张榜能不能用、最该注意什么（≤100字）",\n'
-        '  "good": "优质股的共同特征与代表个股的原因（≤200字，引用数字）",\n'
-        '  "warn": "有雷股的共同雷点、最该回避的和理由（≤200字，引用数字）",\n'
-        '  "top_program": [{"code":"6位代码","why":"为什么它配得上程序前十（≤120字）",'
-        '"edge":"它相对同期其他票独有的优势（≤60字）","risk":"最大风险（≤60字）",'
-        '"invalid":"作废条件：价格/财报口径（≤60字）"}],\n'
-        '  "top_ai": [{"code":"6位代码","why":"你为什么把它放进自己的前十（≤120字）",'
-        '"vs":"与程序排名的分歧点（≤60字）"}],\n'
-        '  "avoid": [{"code":"6位代码","why":"为什么今天不碰（≤80字）"}],\n'
-        '  "golden": [{"code":"6位代码","why":"三项条件各对应哪条数据（≤100字）"}],\n'
-        '  "trap": [{"code":"6位代码","why":"三条坏条件各对应哪条数据（≤100字）"}],\n'
-        '  "blindspots": "数据边界与必须人工核对的事（≤200字）"\n'
+        '  "verdict": "一句话：今天这张榜能不能用、最该注意什么（≤80字）",\n'
+        '  "strategy": "交易策略（仅技术/筹码视角）：几成仓、节奏、等回踩/不追高、止损纪律（≤200字）",\n'
+        '  "good": "优质股的共同特征与代表个股的原因（≤120字，引用数字）",\n'
+        '  "warn": "有雷股的共同雷点、最该回避的和理由（≤120字，引用数字）",\n'
+        '  "top_program": [{"code":"6位代码","why":"为什么它配得上程序前十（≤60字）",'
+        '"edge":"它相对同期其他票独有的优势（≤40字）","risk":"最大风险（≤40字）",'
+        '"invalid":"作废条件：价格/财报口径（≤40字）"}],\n'
+        '  "top_ai": [{"code":"6位代码","why":"你为什么把它放进自己的前十（≤60字）",'
+        '"vs":"与程序排名的分歧点（≤40字）","chip":"筹码/趋势特征（≤50字）",'
+        '"buy":"买点/止损/作废条件（≤50字）"}]\n'
         "}\n"
         f"top_program 必须覆盖程序前十（不足 {cfg.ai_focus_n} 只时给全部），只允许用事实包里出现的 code；"
-        f"top_ai 最多 {cfg.ai_cand_n} 只，鼓励与程序前十不同（程序前十里已有的不要在 top_ai 重复）。"
-        "golden/trap 可为空数组。所有字段合计不超过 8000 字（建议 3000-5000 字），宁短勿长。"
+        f"top_ai 最多 {cfg.ai_cand_n} 只，从全榜里挑、优先程序十名以后，与 top_program 重合的不要重复。"
+        "所有字段合计不超过 8000 字（建议 4000-6000 字），宁短勿长。"
     )
 
 
-def _digest_prompt(meta: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
+def _schema2(cfg: Config) -> str:
+    return (
+        "严格输出 JSON（不要 markdown 代码块、不要任何解释文字），字段如下：\n"
+        "{\n"
+        '  "golden": [{"code":"6位代码","why":"三项条件各对应哪条数据（≤50字）"}],\n'
+        '  "watch": [{"code":"6位代码","why":"为什么先观察、等什么信号（≤50字）"}],\n'
+        '  "trap": [{"code":"6位代码","why":"三条坏条件各对应哪条数据（≤50字）"}],\n'
+        '  "discipline": ["执行铁律，每条≤30字，最多7条"],\n'
+        '  "trap_check": "黄金坑 vs 价值陷阱判别条件，高度浓缩（≤150字）",\n'
+        '  "blindspots": "数据边界与必须人工核对的事（≤120字）"\n'
+        "}\n"
+        "golden/watch/trap 三组互斥：每只股票只能进一组，优先级 雷区>黄金坑>买入观察；"
+        f"每组最多 {min(5, cfg.ai_cand_n)} 只，可为空数组。只允许用事实包里出现的 code。"
+    )
+
+
+def _prompt1(meta: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
     focus = program_focus(top, deep, cfg)
     focus_s = "\n".join(f"{i}. {r['t'].get('name')}({r['code']}) 档={r['grade']}"
                         for i, r in enumerate(focus, 1))
     return (
-        "任务：为今天的 A 股多因子选股结果写一份交易备忘录。读这份备忘录的人自己会看表格，"
-        "所以你要给的是判断，不是复述数据。\n\n"
+        "任务：为今天的 A 股多因子选股结果写一份交易备忘录。读的人会看表格，"
+        "所以你要给的是判断，不是复述数据。你同时是【基本面分析师】和【技术·筹码分析师】，"
+        "一次输出两种视角（字段分区：基本面写 why/good/warn，技术筹码写 strategy/chip/buy）。\n\n"
         "【程序前十（按 档位 优质>一般>有雷、同档精调分降序，确定性排序）】\n"
         f"{focus_s}\n\n"
         + _RULES + "\n\n"
@@ -519,24 +534,43 @@ def _digest_prompt(meta: dict, top: list[dict], deep: list[dict], cfg: Config) -
         "3. top_program 逐只写：why 要说出它凭什么在榜上（因子贡献/财务或筹码的具体数字），"
         "edge 写它相对同批票的独有优势，risk 写最大风险，invalid 写作可验证的作废条件"
         "（跌破某价位/某财报口径恶化）。\n"
-        "4. top_ai 是你自己的前十：可以从程序十名以后挑，也可以从规则判『有雷』里挑你认为误判的"
-        "（必须用事实包数字说明为什么规则口径失效）。vs 写清与程序排序的分歧点。\n"
-        "5. avoid 只列今天真不能碰的（≤5 只）。\n"
-        "6. golden/trap 严格按固定判据逐条对数据，没有就空数组，不要硬凑。\n"
-        "7. blindspots 写清数据时效/覆盖/口径限制，以及哪些结论必须人工核对原始财报。\n"
-        "8. 禁止：编造数字、引用外部新闻、写『注意风险/值得关注/或将』这类空话、"
+        "4. top_ai 是你自己的前十：从全榜 50 只里挑，优先程序十名以后，也可以从规则判『有雷』"
+        "里挑你认为误判的（必须用事实包数字说明为什么规则口径失效）。why 写为什么，vs 写与程序"
+        "排序的分歧点，chip 写筹码/趋势特征（获利盘、成本线、量能），buy 写买点/止损/作废条件。"
+        "与 top_program 重合的不要在 top_ai 重复。\n"
+        "5. 禁止：编造数字、引用外部新闻、写『注意风险/值得关注/或将』这类空话、"
         "重复表格里已有的价格罗列。\n\n"
-        + _schema(cfg) + "\n\n"
+        + _schema1(cfg) + "\n\n"
         "【组合层与数据可信度（程序口径）】\n" + _context(meta, top, cfg) + "\n\n"
         "【事实包（全榜，每只三行：概览 / 财务与利润质量 / 筹码技术因子）】\n"
         + _facts(top, deep, cfg) + "\n\n" + _DATA_NOTE
     )
 
 
+def _prompt2(meta: dict, top: list[dict], deep: list[dict], cfg: Config, view: str) -> str:
+    groups = grade_groups(top, deep, cfg)
+    return (
+        "任务：你是交易员兼风控官，对下面这份已完成的量化选股分析做终审。只做三件事：\n"
+        "1) 把股票分成三组（互斥，优先级 雷区>黄金坑>买入观察）：\n"
+        "   golden=黄金坑：好基本面+好筹码+好周期，可分批左侧潜伏；\n"
+        "   watch=买入观察：基本面/位置不差但时机未到，写清等什么信号；\n"
+        "   trap=雷区：坏基本面/坏筹码/坏周期，无论跌多深不碰。\n"
+        "2) discipline：执行铁律，固定框架（分批建仓、单票仓位上限、止损、不追高、财报红线）"
+        "内补细节，每条≤30字，最多7条。\n"
+        "3) trap_check：黄金坑 vs 价值陷阱判别条件高度浓缩；blindspots：数据边界。\n\n"
+        + _RULES + "\n\n"
+        "【规则档位（供核对；你的分类与规则档位冲突时，在 why 里说明为什么规则口径失效）】\n"
+        + _grades_to_text(groups) + "\n\n"
+        "【前序分析（基本面/技术筹码）】\n" + view + "\n\n"
+        "【事实包】\n" + _facts(top, deep, cfg) + "\n\n" + _DATA_NOTE
+        + "\n\n" + _schema2(cfg)
+    )
+
+
 def _bad_codes(obj: dict, allow: dict[str, str]) -> list[str]:
     """所有 code 必须在当日名单内（防编造代码）；返回违规描述。"""
     bad: list[str] = []
-    for key in ("top_program", "top_ai", "avoid", "golden", "trap"):
+    for key in ("top_program", "top_ai", "avoid", "golden", "watch", "trap"):
         for it in obj.get(key) or []:
             if not isinstance(it, dict):
                 continue
@@ -550,8 +584,31 @@ def _bad_codes(obj: dict, allow: dict[str, str]) -> list[str]:
     return bad
 
 
-def _render_digest(obj: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
-    """JSON → markdown。名称/价格/档位全部由程序填，AI 只提供文字。"""
+def _dedupe_three(obj2: dict) -> dict:
+    """golden/watch/trap 三组互斥：优先级 雷区(trap)>黄金坑(golden)>买入观察(watch)。"""
+    seen: set[str] = set()
+    out: dict[str, list] = {}
+    for key in ("trap", "golden", "watch"):
+        items = []
+        for it in (obj2.get(key) or []):
+            if not isinstance(it, dict):
+                continue
+            c = str(it.get("code", "")).zfill(6)
+            if c in seen:
+                continue
+            seen.add(c)
+            items.append(it)
+        out[key] = items
+    return out
+
+
+def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[dict],
+                   cfg: Config) -> str:
+    """两阶段 JSON → markdown。
+
+    名称/价格/档位全部由程序填，AI 只提供文字；top_ai 与程序前十重合的过滤
+    （两者重复保留其一）；golden/watch/trap 互斥（优先级 雷区>黄金坑>买入观察）。
+    """
     dmap = {str(r.get("code", "")).zfill(6): r for r in deep}
     tmap = {str(r.get("code", "")).zfill(6): r for r in top}
     groups = grade_groups(top, deep, cfg)
@@ -561,83 +618,115 @@ def _render_digest(obj: dict, top: list[dict], deep: list[dict], cfg: Config) ->
         c = str(c).zfill(6)
         return f"{(tmap.get(c) or {}).get('name', '')}({c})"
 
+    def grade_of(c: str) -> str:
+        cc = str(c).zfill(6)
+        return grade_stock(_merge_row(tmap.get(cc, {}), dmap.get(cc, {})), cfg)
+
     def px(c: str) -> str:
         cc = str(c).zfill(6)
         t = tmap.get(cc) or {}
         d = dmap.get(cc) or {}
-        g = grade_stock(_merge_row(t, d), cfg)
-        return f"现价{_num(t.get('price'))}｜{g}｜规则建议{d.get('rec', '—')}"
+        return f"现价{_num(t.get('price'))}｜{grade_of(cc)}｜规则建议{d.get('rec', '—')}"
 
-    out = ["### AI 结论", _clip(obj.get("verdict"), 300), "",
+    out = ["### AI 核心结论", _clip(obj1.get("verdict"), 300), "",
            f"- 优质 {n['优质']} 只 / 一般 {n['一般']} 只 / 有雷 {n['有雷']} 只（规则档位，可复现）",
-           f"- 优质：{_clip(obj.get('good'), 400)}",
-           f"- 有雷：{_clip(obj.get('warn'), 400)}"]
+           f"- 优质：{_clip(obj1.get('good'), 300)}",
+           f"- 有雷：{_clip(obj1.get('warn'), 300)}"]
+    if obj1.get("strategy"):
+        out += ["", "### 交易策略（技术/筹码视角）", _clip(obj1.get("strategy"), 320)]
 
     focus = {r["code"] for r in program_focus(top, deep, cfg)}
-    tp = [it for it in (obj.get("top_program") or []) if isinstance(it, dict)
+    tp = [it for it in (obj1.get("top_program") or []) if isinstance(it, dict)
           and str(it.get("code", "")).zfill(6) in tmap]
     if tp:
-        out += ["", f"### 程序 TOP{len(tp)} 解读"]
+        out += ["", f"### 基本面解读 · 程序 TOP{len(tp)}"]
         for i, it in enumerate(tp, 1):
             c = str(it["code"]).zfill(6)
             out.append(f"**{i}. {nm(c)}** {px(c)}")
             if it.get("why"):
-                out.append(f"- 入选：{_clip(it['why'], 240)}")
+                out.append(f"- 入选：{_clip(it['why'], 120)}")
             if it.get("edge"):
-                out.append(f"- 独有：{_clip(it['edge'], 140)}")
+                out.append(f"- 独有：{_clip(it['edge'], 80)}")
             if it.get("risk"):
-                out.append(f"- 风险：{_clip(it['risk'], 140)}")
+                out.append(f"- 风险：{_clip(it['risk'], 80)}")
             if it.get("invalid"):
-                out.append(f"- 作废：{_clip(it['invalid'], 140)}")
+                out.append(f"- 作废：{_clip(it['invalid'], 80)}")
 
-    ta = [it for it in (obj.get("top_ai") or []) if isinstance(it, dict)
-          and str(it.get("code", "")).zfill(6) in tmap
-          and str(it.get("code", "")).zfill(6) not in focus]
+    # AI 推荐 TOP：与程序前十重合的过滤（重复保留其一=程序段）
+    seen = set(focus)
+    ta: list[dict] = []
+    for it in (obj1.get("top_ai") or []):
+        if not isinstance(it, dict):
+            continue
+        c = str(it.get("code", "")).zfill(6)
+        if c in tmap and c not in seen:
+            seen.add(c)
+            ta.append(it)
+    ta = ta[: int(cfg.ai_cand_n)]
     if ta:
-        out += ["", f"### AI 自选补充（{len(ta)} 只，与程序 TOP 不重合）"]
-        for it in ta[: int(cfg.ai_cand_n)]:
+        out += ["", f"### 基本面解读 · AI 推荐 TOP{len(ta)}"]
+        for it in ta:
             c = str(it["code"]).zfill(6)
-            line = f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 240)}"
+            line = f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 120)}"
             if it.get("vs"):
-                line += f"（分歧：{_clip(it['vs'], 140)}）"
+                line += f"（分歧：{_clip(it['vs'], 80)}）"
             out.append(line)
-    elif obj.get("top_ai"):
-        out += ["", "### AI 自选补充", "- 今日 AI 前十与程序前十完全重合，无额外标的。"]
 
-    av = [it for it in (obj.get("avoid") or []) if isinstance(it, dict)
-          and str(it.get("code", "")).zfill(6) in tmap][:5]
-    if av:
-        out += ["", "### 今日回避"]
-        for it in av:
+        deep_lines = []
+        for it in ta:
             c = str(it["code"]).zfill(6)
-            out.append(f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 180)}")
+            parts = []
+            if it.get("chip"):
+                parts.append(f"筹码/趋势：{_clip(it['chip'], 100)}")
+            if it.get("buy"):
+                parts.append(f"买点/止损：{_clip(it['buy'], 100)}")
+            if parts:
+                deep_lines.append(f"- **{nm(c)}**：{'；'.join(parts)}")
+        if deep_lines:
+            out += ["", "### 深度复盘 · AI 推荐 TOP（技术/筹码视角）"] + deep_lines
+    elif obj1.get("top_ai"):
+        out += ["", "### 基本面解读 · AI 推荐 TOP",
+                "- 今日 AI 前十与程序前十完全重合，无额外标的。"]
 
-    gd = [it for it in (obj.get("golden") or []) if isinstance(it, dict)
-          and str(it.get("code", "")).zfill(6) in tmap][:5]
-    tr = [it for it in (obj.get("trap") or []) if isinstance(it, dict)
-          and str(it.get("code", "")).zfill(6) in tmap][:5]
-    if gd:
-        out += ["", "### 黄金坑（好基本面+好筹码+好周期）"]
-        for it in gd:
-            c = str(it["code"]).zfill(6)
-            out.append(f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 200)}")
-    if tr:
-        out += ["", "### 疑似价值陷阱（三条坏条件）"]
-        for it in tr:
-            c = str(it["code"]).zfill(6)
-            out.append(f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 200)}")
+    # ---- 交易员·风控终审（第二阶段单独调用；失败时只缺这一段）----
+    if obj2:
+        o2 = _dedupe_three(obj2)
+        for key, title, conflict in (
+                ("golden", "黄金坑（好基本面+好筹码+好周期）", "有雷"),
+                ("watch", "买入观察（等信号）", None),
+                ("trap", "雷区（不碰）", "优质")):
+            items = [it for it in (o2.get(key) or []) if isinstance(it, dict)
+                     and str(it.get("code", "")).zfill(6) in tmap][:5]
+            if not items:
+                continue
+            out += ["", f"### 交易员·风控终审 · {title}"]
+            for it in items:
+                c = str(it["code"]).zfill(6)
+                line = f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 100)}"
+                if conflict and grade_of(c) == conflict:
+                    line += f"（⚠ 规则判{conflict}，AI 认为口径失效）"
+                out.append(line)
 
-    if obj.get("blindspots"):
-        out += ["", "### 数据边界", _clip(obj.get("blindspots"), 400)]
+        disc = [str(x) for x in (o2.get("discipline") or [])][:7]
+        if disc:
+            out += ["", "### 纪律清单（执行层面铁律）"]
+            out += [f"- {_clip(x, 40)}" for x in disc]
+
+        if o2.get("trap_check"):
+            out += ["", "### 黄金坑 vs 价值陷阱 判别", _clip(o2.get("trap_check"), 300)]
+        if o2.get("blindspots"):
+            out += ["", "### 数据边界", _clip(o2.get("blindspots"), 240)]
+    else:
+        out += ["", "### 交易员·风控终审",
+                "（本次 AI 终审未生成；规则档位见结论与表格。）"]
+
     out.append("\n（AI 判断基于程序给出的事实包；档位与所有数字由程序计算，可自行核对原始财报。"
                "仅供研究参考，不构成投资建议。）")
     return "\n".join(out)
 
 
-def digest(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
-    """一次调用产出结构化 JSON，再渲染成交易备忘录（结论先行，≤AI_DIGEST_CHARS 字）。"""
-    allow = {str(t.get("code", "")).zfill(6): str(t.get("name", "")) for t in top}
-    prompt = _digest_prompt(meta, top, deep, cfg)
+def _call_json(cfg: Config, prompt: str, allow: dict[str, str], name: str) -> dict:
+    """调用并校验 JSON（2 次尝试，代码必须在当日名单内）。"""
     obj: dict = {}
     problems: list[str] = []
     for attempt in range(2):
@@ -648,37 +737,67 @@ def digest(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
             obj = _parse_json(text)
         except Exception as e:
             problems = [f"无法解析为 JSON（{type(e).__name__}）"]
-            print(f"[ai] JSON 解析失败（第{attempt + 1}次）：{e}", file=sys.stderr)
+            print(f"[ai] {name} JSON 解析失败（第{attempt + 1}次）：{e}", file=sys.stderr)
             print(f"[ai] 原文前600字: {text[:600]!r}", file=sys.stderr)
             continue
         problems = _bad_codes(obj, allow)
         if problems:
-            print(f"[ai] 代码校验失败（第{attempt + 1}次）：{'；'.join(problems[:5])}", file=sys.stderr)
+            print(f"[ai] {name} 代码校验失败（第{attempt + 1}次）：{'；'.join(problems[:5])}",
+                  file=sys.stderr)
             continue
         break
     if not obj:
-        raise RuntimeError("AI 未返回可解析的结构化解读"
+        raise RuntimeError(f"{name}未返回可解析的结构化解读"
                            + (f"：{'；'.join(problems)}" if problems else ""))
     if problems:
         # 第二次仍不合规：剔除违规条目而不是丢弃整份解读
-        for key in ("top_program", "top_ai", "avoid", "golden", "trap"):
+        for key in ("top_program", "top_ai", "avoid", "golden", "watch", "trap"):
             obj[key] = [it for it in (obj.get(key) or []) if isinstance(it, dict)
                         and str(it.get("code", "")).zfill(6) in allow]
-    md = _render_digest(obj, top, deep, cfg)
-    # 字数上限（用户硬约束 8000）：超限再要求压缩一次，仍超则截断并标注
+    return obj
+
+
+def _view_text(obj1: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
+    """终审阶段的参考：第一阶段观点摘要（名称/代码对齐，不含终审占位）。"""
+    tmap = {str(r.get("code", "")).zfill(6): r for r in top}
+
+    def nm(c: str) -> str:
+        c = str(c).zfill(6)
+        return f"{(tmap.get(c) or {}).get('name', '')}({c})"
+
+    lines = ["【AI 核心结论】" + str(obj1.get("verdict", "")),
+             "【交易策略】" + str(obj1.get("strategy", "")),
+             "【优质共性】" + str(obj1.get("good", "")),
+             "【有雷共性】" + str(obj1.get("warn", ""))]
+    for it in (obj1.get("top_program") or []):
+        if isinstance(it, dict) and str(it.get("code", "")).zfill(6) in tmap:
+            c = str(it["code"]).zfill(6)
+            lines.append(f"程序TOP {nm(c)}：{_clip(it.get('why'), 100)}"
+                         f"｜风险：{_clip(it.get('risk'), 60)}")
+    for it in (obj1.get("top_ai") or []):
+        if isinstance(it, dict) and str(it.get("code", "")).zfill(6) in tmap:
+            c = str(it["code"]).zfill(6)
+            lines.append(f"AI自选 {nm(c)}：{_clip(it.get('why'), 100)}"
+                         f"｜筹码：{_clip(it.get('chip'), 60)}"
+                         f"｜买点：{_clip(it.get('buy'), 60)}")
+    return "\n".join(lines)
+
+
+def digest(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
+    """两阶段：①基本面+技术筹码一次产出 ②风控终审单独调用；渲染 ≤AI_DIGEST_CHARS 字。
+
+    阶段②失败只缺终审段；阶段①失败整体降级为程序规则摘要（ai_interpret 兜底）。
+    """
+    allow = {str(t.get("code", "")).zfill(6): str(t.get("name", "")) for t in top}
+    obj1 = _call_json(cfg, _prompt1(meta, top, deep, cfg), allow, "基本面/技术")
+    obj2: dict | None = None
+    try:
+        obj2 = _call_json(cfg, _prompt2(meta, top, deep, cfg, _view_text(obj1, top, deep, cfg)),
+                          allow, "风控终审")
+    except Exception as e:
+        print(f"[ai] 风控终审生成失败，仅推送前半部分：{e}", file=sys.stderr)
+    md = _render_digest(obj1, obj2, top, deep, cfg)
     limit = int(getattr(cfg, "ai_digest_chars", 8000) or 8000)
-    if _digest_chars(md) > limit:
-        try:
-            short = _call(cfg, prompt + f"\n\n【上一次输出约 {_digest_chars(md)} 字，超过 {limit} 字上限，"
-                                        "请压缩到 5000 字以内重写：保留全部代码条目，删掉解释性长句，"
-                                        "每条 why 压到 60 字以内】")
-            obj2 = _parse_json(short)
-            if not _bad_codes(obj2, allow):
-                md2 = _render_digest(obj2, top, deep, cfg)
-                if _digest_chars(md2) < _digest_chars(md):
-                    md = md2
-        except Exception as e:
-            print(f"[ai] 压缩重写失败：{e}", file=sys.stderr)
     if _digest_chars(md) > limit:
         print(f"[ai] 解读 {_digest_chars(md)} 字超上限 {limit}，截断", file=sys.stderr)
         md = md[: limit] + "\n\n（已按字数上限截断）"

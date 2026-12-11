@@ -82,42 +82,70 @@ def test_bad_codes_rejects_unknown():
     allow = {"301716": "鸿富诚"}
     assert _bad_codes({"top_ai": [{"code": "600000", "why": "x"}]}, allow)
     assert _bad_codes({"top_ai": [{"code": "301716", "why": "x"}]}, allow) == []
+    assert _bad_codes({"watch": [{"code": "600000", "why": "x"}]}, allow)
     assert _bad_codes({"verdict": "看好 鸿富诚(999999)"}, allow)
+
+
+def test_dedupe_three_priority():
+    """golden/watch/trap 互斥：雷区>黄金坑>买入观察。"""
+    o = {"trap": [{"code": "301716", "why": "t"}],
+         "golden": [{"code": "301716", "why": "g"}, {"code": "300001", "why": "g2"}],
+         "watch": [{"code": "300001", "why": "w"}]}
+    d = ai._dedupe_three(o)
+    assert [x["code"] for x in d["trap"]] == ["301716"]
+    assert [x["code"] for x in d["golden"]] == ["300001"]
+    assert d["watch"] == []
 
 
 def test_render_uses_program_numbers():
     top = [_stock_row(name="鸿富诚", code="301716", score_adj=2.5, rank=1, price=10.0)]
     deep = [_stock_row(name="鸿富诚", code="301716", rec="一般·观望")]
-    obj = {"verdict": "ok", "good": "g", "warn": "w",
+    obj = {"verdict": "ok", "strategy": "仓位三成，等回踩", "good": "g", "warn": "w",
            "top_program": [{"code": "301716", "why": "w1", "edge": "e", "risk": "r", "invalid": "i"}],
-           "top_ai": [], "avoid": [], "golden": [], "trap": [], "blindspots": "b"}
-    md = _render_digest(obj, top, deep, Config())
+           "top_ai": [], "blindspots": "b"}
+    md = _render_digest(obj, None, top, deep, Config())
     assert "鸿富诚(301716)" in md
     assert "优质" in md           # 档位由程序渲染，AI 没写档位
     assert "现价10.00" in md
+    assert "交易策略（技术/筹码视角）" in md
+
+
+def test_render_dedups_ai_top_against_program_top():
+    """AI 推荐 TOP 与程序 TOP 重合的过滤（重复保留其一）。"""
+    codes = [f"3000{i:02d}" for i in range(11)]
+    top = [_stock_row(name=f"股{i}", code=c, price=10.0) for i, c in enumerate(codes)]
+    deep = [dict(r) for r in top]
+    f = program_focus(top, deep, Config())
+    focus_codes = {r["code"] for r in f}
+    outside = [c for c in codes if c not in focus_codes][0]
+    inside = f[0]["code"]
+    obj = {"verdict": "ok", "strategy": "s", "good": "g", "warn": "w",
+           "top_program": [{"code": inside, "why": "p"}],
+           "top_ai": [{"code": inside, "why": "dup"}, {"code": outside, "why": "ai"}],
+           "blindspots": "b"}
+    md = _render_digest(obj, None, top, deep, Config())
+    assert "AI 推荐 TOP1" in md        # 程序 TOP 内的被去重，只剩榜外 1 只
+    assert "dup" not in md
+    assert outside in md
 
 
 def test_digest_length_cap(monkeypatch):
-    """超长 AI 输出必须被压回 ai_digest_chars 以内。"""
+    """超长 AI 输出必须被截断回 ai_digest_chars 以内。"""
     cfg = Config()
     cfg.ai_digest_chars = 300
     top = [_stock_row(name="鸿富诚", code="301716", score_adj=2.5, rank=1, price=10.0)]
     deep = [_stock_row(name="鸿富诚", code="301716")]
-    big = {"verdict": "v" * 200, "good": "g" * 200, "warn": "w" * 200,
+    big = {"verdict": "v" * 200, "strategy": "s" * 200, "good": "g" * 200, "warn": "w" * 200,
            "top_program": [{"code": "301716", "why": "w" * 200}],
-           "top_ai": [], "avoid": [], "golden": [], "trap": [], "blindspots": "b" * 200}
+           "top_ai": [], "avoid": [], "golden": [], "watch": [], "trap": [],
+           "blindspots": "b" * 200}
     calls = {"n": 0}
 
     def fake_call(cfg2, prompt):
         calls["n"] += 1
-        if calls["n"] == 1:
-            return json.dumps(big, ensure_ascii=False)
-        return json.dumps({"verdict": "ok", "good": "ok", "warn": "ok",
-                           "top_program": [{"code": "301716", "why": "短"}],
-                           "top_ai": [], "avoid": [], "golden": [], "trap": [],
-                           "blindspots": "ok"}, ensure_ascii=False)
+        return json.dumps(big, ensure_ascii=False)
 
     monkeypatch.setattr(ai, "_call", fake_call)
     md = ai.digest(cfg, top, deep, {})
     assert _digest_chars(md) <= cfg.ai_digest_chars + 30
-    assert calls["n"] >= 2        # 触发了一次压缩重写
+    assert calls["n"] == 2        # 两阶段各调用一次
