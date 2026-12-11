@@ -1,6 +1,6 @@
 {
   "source": "eastmoney",
-  "universe": "5567 → 3357 只 | 行业数 126 | 市值中位数 59 亿",
+  "universe": "5567 → 3419 只 | 行业数 126 | 市值中位数 59 亿",
   "w_value": 0.3,
   "w_quality": 0.4,
   "w_momentum": 0.15,
@@ -22,7 +22,7 @@
   "wfp": "4cc315ca",
   "pit": {
     "enabled": true,
-    "rows": 25961,
+    "rows": 26009,
     "coverage": 1.0,
     "changed": 0.0005,
     "lag_days": 36.0,
@@ -32,10 +32,10 @@
   },
   "degraded": false,
   "var_attr": {
-    "f_value": 0.4106,
-    "f_quality": 0.3456,
-    "f_momentum": 0.1691,
-    "f_lowvol": 0.2325
+    "f_value": 0.4143,
+    "f_quality": 0.3467,
+    "f_momentum": 0.1705,
+    "f_lowvol": 0.2312
   },
   "target": {
     "f_value": 0.3,
@@ -47,16 +47,16 @@
     "f_liquidity": 0.0
   },
   "factor_corr": {
-    "f_value|f_quality": 0.09,
-    "f_value|f_momentum": 0.119,
-    "f_value|f_lowvol": 0.563,
-    "f_value|f_liquidity": 0.364,
-    "f_quality|f_momentum": -0.02,
-    "f_quality|f_lowvol": -0.105,
-    "f_quality|f_liquidity": -0.083,
-    "f_momentum|f_lowvol": 0.171,
-    "f_momentum|f_liquidity": 0.079,
-    "f_lowvol|f_liquidity": 0.665
+    "f_value|f_quality": 0.102,
+    "f_value|f_momentum": 0.13,
+    "f_value|f_lowvol": 0.562,
+    "f_value|f_liquidity": 0.362,
+    "f_quality|f_momentum": -0.022,
+    "f_quality|f_lowvol": -0.108,
+    "f_quality|f_liquidity": -0.08,
+    "f_momentum|f_lowvol": 0.175,
+    "f_momentum|f_liquidity": 0.072,
+    "f_lowvol|f_liquidity": 0.664
   },
   "var_attr_warn": [
     "f_lowvol"

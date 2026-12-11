@@ -4,21 +4,21 @@
   "horizons": {
     "1": {
       "valid_days": 2,
-      "top_mean": 0.0027478939239358366,
-      "bottom_mean": -0.001575907640634356,
-      "spread_mean": 0.004323801564570193,
-      "spread_net_mean": 0.0013238015645701926,
+      "top_mean": 0.003120984722261776,
+      "bottom_mean": -0.0027645694823186405,
+      "spread_mean": 0.005885554204580416,
+      "spread_net_mean": 0.002885554204580417,
       "bench_mean": 0.004617995167378375,
-      "port_mean": 0.005087757484451274,
-      "excess_mean": 0.0004697623170728999,
-      "excess_net": -0.0025302376829271,
-      "q5_excess_mean": -0.0018701012434425381,
+      "port_mean": 0.005517806347561828,
+      "excess_mean": 0.0008998111801834532,
+      "excess_net": -0.002100188819816547,
+      "q5_excess_mean": -0.001497010445116599,
       "cash_mean": 0.0,
       "port_names": 50.0,
       "bench_label": "中证全指",
       "bench_pool_days": 0,
       "turnover": 0.35582822085889576,
-      "ic_mean": 0.055666486437417007,
+      "ic_mean": 0.0746709511969222,
       "icir": NaN,
       "icir_nonoverlap": NaN,
       "t_stat": NaN,
@@ -34,29 +34,29 @@
   "cost_levels": [
     {
       "cost": 0.0,
-      "excess_net": 0.0004697623170728999
+      "excess_net": 0.0008998111801834532
     },
     {
       "cost": 0.001,
-      "excess_net": -0.0015302376829271001
+      "excess_net": -0.0011001888198165469
     },
     {
       "cost": 0.0015,
-      "excess_net": -0.0025302376829271
+      "excess_net": -0.002100188819816547
     },
     {
       "cost": 0.0025,
-      "excess_net": -0.0045302376829271
+      "excess_net": -0.004100188819816547
     },
     {
       "cost": 0.004,
-      "excess_net": -0.007530237682927101
+      "excess_net": -0.007100188819816547
     }
   ],
   "score_src": "pit",
   "pit": {
     "enabled": true,
-    "rows": 25961,
+    "rows": 26009,
     "coverage": 1.0,
     "changed": 0.0005,
     "lag_days": 36.0,
@@ -68,26 +68,26 @@
   "benchmark_label": "中证全指",
   "wfp": "4cc315ca",
   "fwd_src": "panel",
-  "limit_excluded": 4,
+  "limit_excluded": 8,
   "lookahead": {
     "rows": 0,
     "ratio": 0.0,
     "days": 0
   },
   "valid_days": 2,
-  "n_cross": 1997,
-  "top_mean": 0.0027478939239358366,
-  "bottom_mean": -0.001575907640634356,
-  "spread_mean": 0.004323801564570193,
-  "ic_mean": 0.055666486437417007,
+  "n_cross": 2000,
+  "top_mean": 0.003120984722261776,
+  "bottom_mean": -0.0027645694823186405,
+  "spread_mean": 0.005885554204580416,
+  "ic_mean": 0.0746709511969222,
   "icir": NaN,
   "hit_rate": 0.5,
-  "excess_mean": 0.0004697623170728999,
+  "excess_mean": 0.0008998111801834532,
   "var_attr": {
-    "f_value": 0.4106,
-    "f_quality": 0.3454,
-    "f_momentum": 0.1691,
-    "f_lowvol": 0.2324
+    "f_value": 0.4142,
+    "f_quality": 0.3465,
+    "f_momentum": 0.1706,
+    "f_lowvol": 0.231
   },
   "target": {
     "f_value": 0.3,
@@ -99,16 +99,16 @@
     "f_liquidity": 0.0
   },
   "factor_corr": {
-    "f_value|f_quality": 0.089,
-    "f_value|f_momentum": 0.118,
-    "f_value|f_lowvol": 0.563,
-    "f_value|f_liquidity": 0.364,
-    "f_quality|f_momentum": -0.02,
-    "f_quality|f_lowvol": -0.106,
-    "f_quality|f_liquidity": -0.083,
-    "f_momentum|f_lowvol": 0.171,
-    "f_momentum|f_liquidity": 0.079,
-    "f_lowvol|f_liquidity": 0.665
+    "f_value|f_quality": 0.101,
+    "f_value|f_momentum": 0.129,
+    "f_value|f_lowvol": 0.562,
+    "f_value|f_liquidity": 0.362,
+    "f_quality|f_momentum": -0.021,
+    "f_quality|f_lowvol": -0.11,
+    "f_quality|f_liquidity": -0.08,
+    "f_momentum|f_lowvol": 0.175,
+    "f_momentum|f_liquidity": 0.072,
+    "f_lowvol|f_liquidity": 0.664
   },
   "var_attr_warn": [
     "f_lowvol"
