@@ -26,3 +26,4 @@ _backup*/
 
 # 敏感部署文档（含 PAT 占位符，不提交）
 deploy/
+data/static/fin_hist.csv

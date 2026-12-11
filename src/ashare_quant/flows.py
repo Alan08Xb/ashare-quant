@@ -2,10 +2,10 @@
 
 三个新增信息维度（与价值/质量/动量/低波正交，默认 0 权重先攒 IC）：
 
-1. **财报报告期**（point-in-time 校验用）
+1. **财报报告期**（point-in-time 对齐用）
    东财业绩报表 RPT_LICO_FN_CPD：一次拿全市场某报告期的 REPORTDATE + NOTICE_DATE。
-   快照里的 roe/np_yoy 是 clist 当日值（按披露进度更新），但存档不带报告期——
-   回测无法校验「打分日 ≥ 披露日」。落盘后 backtest 做前视检查，报告展示「财务截至」。
+   pit.py 在此基础上按披露日回溯（notice_date ≤ 快照日）并重算财务因子；
+   这里的 report_dates 只保留最新一期，用于报告展示「财务截至」。
 
 2. **股东户数环比**（筹码集中，经典 A 股因子）
    东财 RPT_HOLDERNUM_DET：HOLDER_NUM_RATIO 即较上期变动（%）。户数减少 = 筹码集中

@@ -169,6 +169,23 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     except Exception as e:
         print(f"      !! 辅助因子回填失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
 
+    # P0 回测数据源：PIT 财务面板 + 基准指数（缓存；失败沿用旧库，不阻塞出榜）。
+    # 只在东财可用时刷：Actions 机房 IP 对东财 F10/push2his 不友好，降级路径上
+    # 硬刷会白耗 7 分钟（最后仍是空），所以 source=sina 时直接用旧缓存/回退。
+    from . import benchmark
+    from . import pit as pit_mod
+    if source == "eastmoney":
+        for _name, _fn in (("PIT 财务面板", lambda: pit_mod.refresh(cfg)),
+                           ("基准指数", lambda: benchmark.refresh(cfg))):
+            try:
+                _fn()
+            except Exception as e:
+                print(f"      !! {_name}刷新失败（{type(e).__name__}: {e}），沿用旧库",
+                      file=sys.stderr)
+    else:
+        print("      跳过 PIT/基准刷新（非东财源）：回测沿用本地缓存，缺失则回退旧口径",
+              file=sys.stderr)
+
     # 新浪源若已回填静态库(行业/ROE/毛利/净利/上市日)，quality 与 industry_bonus 已生效，
     # 走和东财一样的单遍打分，不再两段式(那段只为补缺失基本面)。仅当新浪源且静态库也为空
     # (首次冷启动，只能靠 baostock 补)才走两段式，并加绝对质量门槛防低价垃圾股刷屏。
@@ -322,10 +339,14 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         "merge_lowrisk": cfg.merge_lowrisk,
         "size_neutral": cfg.size_neutral, "topn": cfg.top_n,
         "industry_cap": cfg.industry_cap_ratio,
+        "max_weight": cfg.max_weight,
+        "benchmark": cfg.benchmark,
+        "benchmark_label": benchmark.benchmark_label(cfg),
         "vol_days": cfg.vol_days, "fund_bonus_new": cfg.fund_bonus_new,
         "w_margin": cfg.w_margin, "w_holder": cfg.w_holder,
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
         "wfp": wfp,
+        "pit": (bt or {}).get("pit"),
         # 数据降级提示：东财接口故障时 source=sina 且关键字段缺失，分数不具可比性
         "degraded": source != "eastmoney",
     }
@@ -571,8 +592,8 @@ def _print_backtest(bt: dict, cfg: Config) -> None:
         p = hz[n]
         net = p.get("spread_net_mean")
         net_s = f" | 扣成本后 {net:+.2%}" if net is not None and net == net else ""
-        print(f"  {n:>2}日 多头超额 {p.get('excess_mean', float('nan')):+.2%} "
-              f"(vs 全市场等权) | 分组差 {p['spread_mean']:+.2%}{net_s} "
+        print(f"  {n:>2}日 组合超额 {p.get('excess_mean', float('nan')):+.2%} "
+              f"(vs {bt.get('benchmark_label', '中证全指')}) | 分组差 {p['spread_mean']:+.2%}{net_s} "
               f"| RankIC {p['ic_mean']:+.3f} | ICIR(非重叠) {p.get('icir_nonoverlap', float('nan')):+.2f} "
               f"(t={p.get('t_stat', float('nan')):+.2f}) | 多头占优 {p['hit_rate']:.0%} "
               f"| 换手 {p.get('turnover', float('nan')):.0%} | 样本 {p['valid_days']}天")

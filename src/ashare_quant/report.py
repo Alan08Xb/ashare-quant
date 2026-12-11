@@ -32,6 +32,7 @@ FMT = {
     # 0-100 相对强度分（2026-12）：展示层用，替代原始 z 分观感
     "score_pct": "{:.1f}",
     "score_adj_pct": "{:.1f}",
+    "weight": "{:.1%}",
 }
 
 
@@ -110,7 +111,29 @@ def _attr_line(meta: dict) -> str:
     return "·".join(parts)
 
 
-def _data_quality_warn(meta: dict) -> str:
+def _max_weight(meta: dict) -> float:
+    """单票上限展示值：新 meta 有就用，旧产物（无此字段）按默认 3% 展示。"""
+    v = meta.get("max_weight")
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.03
+
+
+def _bench_label(meta: dict, backtest: dict | None = None) -> str:
+    """基准展示名（新产物写在 meta/bt，旧产物回退中证全指）。"""
+    bt = backtest or {}
+    return str(bt.get("benchmark_label") or meta.get("benchmark_label")
+               or "中证全指")
+
+
+def _pit_line(meta: dict, backtest: dict | None = None) -> str:
+    """PIT 财务对齐口径展示：覆盖/回溯比例，未启用时明确告警。"""
+    p = (backtest or {}).get("pit") or meta.get("pit") or {}
+    if p.get("enabled"):
+        return (f"财务口径：point-in-time（as-of 覆盖 {float(p.get('coverage') or 0):.0%}，"
+                f"回溯上一期 {float(p.get('backfilled') or 0):.0%}）")
+    return "财务口径：未做 as-of 对齐（回测质量/价值因子可能前视）"
+
+
+def _data_quality_warn(meta: dict, backtest: dict | None = None) -> str:
     """数据完整度提示：K线覆盖不足 / 标定偏离 / 复用稍早快照（报告红条用）。"""
     msgs = []
     if meta.get("stale_db"):
@@ -124,6 +147,10 @@ def _data_quality_warn(meta: dict) -> str:
     if warn:
         names = "、".join(_ATTR_NAMES.get(k, k) for k in warn)
         msgs.append(f"因子标定偏离目标（>1.5× 或 <0.5×）：{names}，见下方实测方差占比")
+    p = (backtest or {}).get("pit") or meta.get("pit") or {}
+    if (backtest or {}).get("ok") and not p.get("enabled"):
+        msgs.append("回测未启用 PIT 财务对齐：历史快照的财务字段是当前值，"
+                    "质量/价值因子 IC 可能含前视偏差，超额参考价值有限")
     return "；".join(msgs)
 
 
@@ -138,14 +165,16 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         f"> **0-100 分为榜内相对强度**（第一名恒 100，非绝对质量分；已按 ±2.5σ 截尾）  ",
         f"> **数据快照**：{meta.get('data_time','—')}（盘中每次跑榜会刷新，与上一榜的数字可能不同）  ",
         f"> **市值中性化**：{'开' if meta.get('size_neutral') else '关'} · **行业上限**："
-        f"{meta.get('industry_cap') or 0:.0%}  ",
+        f"{meta.get('industry_cap') or 0:.0%} · **单票上限**：{_max_weight(meta):.0%}  "
+        f"  ",
+        f"> **基准**：{_bench_label(meta, backtest)}（价格指数，不含分红）  ",
         f"> **财务数据截至**：{meta.get('report_period', '—')}"
-        f"（披露 {meta.get('notice_date_max', '—')}）"
+        f"（披露 {meta.get('notice_date_max', '—')}） · {_pit_line(meta, backtest)}"
         + (f" · **实测方差占比**：{_attr_line(meta)}" if _attr_line(meta) else ""),
         "",
     ]
-    if _data_quality_warn(meta):
-        lines += [f"> ⚠️ {_data_quality_warn(meta)}", ""]
+    if _data_quality_warn(meta, backtest):
+        lines += [f"> ⚠️ {_data_quality_warn(meta, backtest)}", ""]
     if meta.get("degraded"):
         lines += [
             "> ⚠️ **今日东财接口异常，数据已降级（新浪源）**：行业/动量等字段缺失，",
@@ -161,7 +190,7 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
         lines += [
             "## 自我检验（基于已积累历史快照）",
             "",
-            "| 周期 | 多头超额(vs等权) | 分组差(最高分-最低分) | RankIC | ICIR(非重叠) | 多头占优 | 换手 |",
+            f"| 周期 | 组合超额(vs {_bench_label(meta, backtest)}) | 分组差(最高分-最低分) | RankIC | ICIR(非重叠) | 组合超额胜率 | 换手 |",
             "|---|---|---|---|---|---|---|",
         ]
         hz = bt.get("horizons", {})
@@ -170,12 +199,13 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
             lines.append(f"| {n}日 | {p.get('excess_mean', float('nan')):+.2%} | "
                          f"{p['spread_mean']:.2%} | {p['ic_mean']:.3f} | "
                          f"{p.get('icir_nonoverlap', float('nan')):+.2f} | "
-                         f"{p['hit_rate']:.0%} | {p.get('turnover', float('nan')):.0%} |")
+                         f"{p.get('port_hit', p['hit_rate']):.0%} | {p.get('turnover', float('nan')):.0%} |")
         lines += [
             "",
             f"> 前向收益从**全市场收盘价面板**取（无幸存者偏差）；ICIR 用步长=周期 的非重叠采样，"
-            f"避免重叠窗口虚高；多头超额 = Top 组收益 − 全市场等权基准，A股不能做空，"
-            f"这个才是能落地的口径。主周期 {bt.get('main_horizon')}日（持仓周期）；"
+            f"避免重叠窗口虚高；**组合超额 = 行业上限 {meta.get('industry_cap') or 0:.0%} + 单票 3% "
+            f"约束的等权组合收益 − {_bench_label(meta, backtest)}**（A股不能做空，这个才是能落地的口径）；"
+            f"财务字段按披露日 as-of 对齐，晚于快照日自动回溯上一期。主周期 {bt.get('main_horizon')}日（持仓周期）；"
             f"历史天数越少越不具统计意义（健康度要求 ≥{bt.get('health_min_days', 20)} 天）。",
             "",
         ]
@@ -190,14 +220,15 @@ def render_markdown(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.Data
     lines += ["## Top 组合", ""]
     cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up", "heat",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
-                        "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
+                        "floatcap", "turnover", "weight", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     header = "| " + " | ".join({"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
                                 "price": "现价", "pct": "今涨跌", "limit_up": "涨停", "heat": "热度",
                                 "ret_60": "60日涨幅",
                                 "roe": "ROE%", "np_yoy": "净利同比", "gross_margin": "毛利率",
                                 "pe": "PE", "pb": "PB", "floatcap": "流通市值",
-                                "turnover": "换手", "score_adj_pct": "精调分(0-100)",
+                                "turnover": "换手", "weight": "仓位",
+                                "score_adj_pct": "精调分(0-100)",
                                 "score_pct": "因子分(0-100)"}.get(c, c) for c in cols) + " |"
     sep = "|" + "---|" * len(cols)
     rows = [header, sep]
@@ -314,16 +345,17 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
                 rows.append(f"<tr><td>{n}日</td><td class=\"big\">{p.get('excess_mean', float('nan')):+.2%}</td>"
                             f"<td>{p['spread_mean']:.2%}</td><td>{p['ic_mean']:.3f}</td>"
                             f"<td>{p.get('icir_nonoverlap', float('nan')):+.2f}</td>"
-                            f"<td>{p['hit_rate']:.0%}</td><td>{p.get('turnover', float('nan')):.0%}</td>"
+                            f"<td>{p.get('port_hit', p['hit_rate']):.0%}</td><td>{p.get('turnover', float('nan')):.0%}</td>"
                             f"<td>{p['valid_days']}天</td></tr>")
             bt_html = f"""
             <div class="card">
               <h3>自我检验 <span class="tag">历史 {bt.get('days')} 个交易日 · 主周期 {bt.get('main_horizon')}日 · 前向收益取价格面板</span></h3>
               <table class="bt">
-                <tr><th>周期</th><th>多头超额(vs等权)</th><th>分组差</th><th>RankIC</th><th>ICIR(非重叠)</th><th>多头占优</th><th>换手</th><th>样本</th></tr>
+                <tr><th>周期</th><th>组合超额(vs {_bench_label(meta, backtest)})</th><th>分组差</th><th>RankIC</th><th>ICIR(非重叠)</th><th>组合超额胜率</th><th>换手</th><th>样本</th></tr>
                 {''.join(rows)}
               </table>
-              <p class="hint">多头超额 = Top 组收益 − 全市场等权基准（A股不能做空，看这个不看多空差）；ICIR 非重叠采样防重叠窗口虚高。积累 60 个交易日后才有统计意义。</p>
+              <p class="hint">组合超额 = 行业上限约束 + 单票 3% 的等权组合收益 − {_bench_label(meta, backtest)}（A股不能做空，看这个不看多空差）；
+              财务字段按披露日 as-of 对齐（晚于快照日回溯上一期）；ICIR 非重叠采样防重叠窗口虚高。积累 60 个交易日后才有统计意义。</p>
             </div>"""
     else:
         bt_html = f"""
@@ -332,12 +364,13 @@ def render_html(top: pd.DataFrame, meta: dict, backtest: dict, deep: pd.DataFram
 
     cols = [c for c in ["rank", "code", "name", "industry", "price", "pct", "limit_up", "heat",
                         "ret_60", "roe", "np_yoy", "gross_margin", "pe", "pb",
-                        "floatcap", "turnover", "score_adj_pct", "score_pct"] if c in top.columns]
+                        "floatcap", "turnover", "weight", "score_adj_pct", "score_pct"] if c in top.columns]
     disp = _fmt_series(top[cols].copy())
     heads = {"rank": "排名", "code": "代码", "name": "名称", "industry": "行业",
              "price": "现价", "pct": "今涨跌", "limit_up": "涨停", "heat": "热度", "ret_60": "60日涨幅", "roe": "ROE%",
              "np_yoy": "净利同比", "gross_margin": "毛利率", "pe": "PE", "pb": "PB",
-             "floatcap": "流通市值", "turnover": "换手", "score_adj_pct": "精调分(0-100)",
+             "floatcap": "流通市值", "turnover": "换手", "weight": "仓位",
+             "score_adj_pct": "精调分(0-100)",
              "score_pct": "因子分(0-100)"}
     thead = "".join(f"<th>{heads.get(c, c)}</th>" for c in cols)
     trs = []
@@ -421,9 +454,12 @@ td.big{{font-size:20px;font-weight:700;color:var(--acc)}}
   <span>市值中性化：{'开' if meta.get('size_neutral') else '关'}</span>
   <span>权重（目标方差占比）：{weights_label(meta)}</span>
   <span>行业上限：{meta.get('industry_cap') or 0:.0%}</span>
+  <span>单票上限：{_max_weight(meta):.0%}</span>
+  <span>基准：{_bench_label(meta, backtest)}（价格指数）</span>
   <span>财务数据截至：{meta.get('report_period','—')}（披露 {meta.get('notice_date_max','—')}）</span>
+  <span>{_pit_line(meta, backtest)}</span>
   {f'<span>实测方差占比：{_attr_line(meta)}</span>' if _attr_line(meta) else ''}
-  {'<div class="warn">⚠️ ' + _data_quality_warn(meta) + '</div>' if _data_quality_warn(meta) else ''}
+  {'<div class="warn">⚠️ ' + _data_quality_warn(meta, backtest) + '</div>' if _data_quality_warn(meta, backtest) else ''}
   {'<div class="warn">⚠️ 今日东财接口异常，数据已降级（新浪源）：行业/动量等字段缺失，综合分不具可比性，深度校验可能缺失，仅供参考。</div>' if meta.get('degraded') else ''}
 </div>
 {bt_html}

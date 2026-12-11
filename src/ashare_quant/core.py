@@ -112,7 +112,11 @@ def select_top(cand: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     因子层的行业中性化只保证"行业内比较"，不限制组合里放多少只同行业票——旧版
     Top50 曾出现 11 只银行（22%），等于一个隐性行业押注。这里在选股层加硬约束：
     单行业最多 max(industry_cap_min, ceil(top_n × industry_cap_ratio)) 只，行业缺失的
-    股票不做限制（用 code 当独立桶）。约束后不足 top_n 时用剩余最高分补齐。
+    股票不做限制（用 code 当独立桶）。
+
+    硬约束优先：约束后不足 top_n 时**不再用剩余最高分补齐**——旧实现的补齐分支会把
+    被行业配额挡掉的同行业高分票又塞回来（10 只候选里 8 只银行、cap=2 时输出 8 只），
+    等于配额只对"第一轮"有效。宁可少选几只，行业上限必须成立。
     """
     if cand.empty:
         return cand
@@ -135,10 +139,48 @@ def select_top(cand: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         picks.append(idx)
         if len(picks) >= n:
             break
-    if len(picks) < n:                        # 行业太集中时用剩余最高分补齐
-        picked = set(picks)
-        picks += [i for i in cand.index if i not in picked][:n - len(picks)]
+    if len(picks) < n:
+        print(f"      !! 行业上限约束后仅选出 {len(picks)}/{n} 只（行业过度集中），"
+              f"按硬约束不补齐", file=sys.stderr)
     return cand.loc[picks]
+
+
+def target_weights(top: pd.DataFrame, cfg: Config) -> pd.Series:
+    """组合目标权重（P0 硬约束）：等权起步，单票 ≤ max_weight，单行业 ≤ industry_cap_ratio。
+
+    要点：
+      - 单票上限 3% 在 TOPN=50 时并不触顶（等权 2%/只），但 TOPN<34 时会生效——
+        此时不足的资金留现金（收益按 0 计），不靠放大权重补满仓；
+      - 行业上限按权重而非只数卡：select_top 已限行业只数，这里再按权重缩放，
+        防止小 TOP（industry_cap_min 允许 2 只同行业）把单行业顶到 40%；
+      - 行业缺失的股票各自独立成桶，不参与行业约束（与 select_top 同口径）。
+    """
+    if top is None or top.empty:
+        return pd.Series(dtype=float)
+    n = len(top)
+    if n <= 0:
+        return pd.Series(dtype=float)
+    cap = float(getattr(cfg, "max_weight", 0) or 0)
+    w = pd.Series(min(1.0 / n, cap) if cap > 0 else 1.0 / n,
+                  index=top.index, dtype=float)
+    ratio = float(getattr(cfg, "industry_cap_ratio", 0) or 0)
+    if ratio <= 0 or "industry" not in top.columns:
+        return w
+    ind = top["industry"].astype(str).str.strip()
+    ind = ind.where(~ind.isin(["", "nan", "None", "<NA>"]))
+    if "code" in top.columns:
+        key = ind.where(ind.notna(), "code:" + top["code"].astype(str))
+    else:
+        key = ind.where(ind.notna(), [f"row:{i}" for i in top.index])
+    for _ in range(20):
+        before = w.copy()
+        for _, grp in w.groupby(key):
+            s = float(grp.sum())
+            if s > ratio:
+                w.loc[grp.index] *= ratio / s
+        if float((w - before).abs().max()) < 1e-12:
+            break
+    return w
 
 
 def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
@@ -194,6 +236,9 @@ def apply_deep_adj(cand: pd.DataFrame, deep: pd.DataFrame, cfg: Config):
     cand["rank"] = cand["score_adj"].rank(ascending=False, method="first")
     cand = cand.sort_values("rank")
     top = select_top(cand, cfg)
+    top = top.copy()
+    # 目标权重：单票 ≤ max_weight(3%)、单行业 ≤ industry_cap_ratio(20%)
+    top["weight"] = target_weights(top, cfg)
     if not deep.empty:
         # 只取 deep 里真实存在的 code：深检部分失败/熔断时 deep 缺行，直接 .loc 会 KeyError
         deep_codes = [c for c in top["code"].astype(str) if c in deep.index]

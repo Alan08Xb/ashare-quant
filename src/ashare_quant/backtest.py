@@ -14,6 +14,14 @@
 4. **成本假设偏乐观**：只扣一次 2×0.15%，没有换手估算。现在输出 Top 组换手率与
    多档成本（0/10/15/25/40 bp）下的超额，让成本敏感性可见。
 
+2026-12-11 P0 修正：
+5. **前视**：财务字段按 notice_date ≤ 快照日 as-of 匹配，晚于则回溯上一期，重算
+   价值/质量因子（pit.apply_asof）；原先只统计不纠正。
+6. **组合**：多头不再是"全池最高分五分之一"，而是行业上限 20% + 单票 3% 的真实
+   组合（core.select_top + core.target_weights），不足 top_n 留现金。
+7. **基准**：默认中证全指 000985（benchmark.forward_returns），不再拿打分池等权当
+   基准——清洗规则本身带来正偏，池等权会低估超额。
+
 同时：回测用**当前权重从 f_* 重算 score**（存档里 f_* 列齐全），而不是读存档的死列——
 权重一改，历史 score 就是旧口径的化石；重算后不同天的分数才可比。
 """
@@ -24,8 +32,11 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
+from .core import select_top, target_weights
 from .factors import attribution_block, score_exposure, weight_fingerprint
 from .history import load_history, load_panel, load_panel_extra
+from . import benchmark
+from . import pit
 
 # 回测周期（单位：快照日，即历史快照序列上的位置差）
 HORIZONS = (1, 5, 20, 60)
@@ -212,13 +223,17 @@ def _health(bt: dict, cfg: Config) -> dict:
     if not m:
         return {"status": "review", "reason": "主周期样本不足。"}
     ic = float(m.get("ic_mean") or 0.0)
-    hit = float(m.get("hit_rate") or 0.0)
+    hit = float(m.get("port_hit", m.get("hit_rate")) or 0.0)
     excess = float(m.get("excess_mean") or 0.0)
     lk = bt.get("lookahead") or {}
     lk_ratio = float(lk.get("ratio") or 0.0)
+    # PIT 已纠正时，前视要以 as-of 后的口径判断；存档原值只作诊断（可能含旧库泄漏）。
+    pstats = bt.get("pit") or {}
+    if pstats.get("enabled"):
+        lk_ratio = float(pstats.get("lookahead") or 0.0)
     if ic < 0 and hit < cfg.health_hit_warn:
         return {"status": "fail",
-                "reason": (f"主周期 {bt.get('main_horizon')}日 RankIC={ic:+.3f}、多头占优 "
+                "reason": (f"主周期 {bt.get('main_horizon')}日 RankIC={ic:+.3f}、组合超额胜率 "
                            f"{hit:.0%}、相对基准超额 {excess:+.2%} —— 因子方向存疑，"
                            f"请勿据此下单，先按报告的分因子 IC 排查哪一环在帮倒忙。")}
     if lk_ratio > 0.05:
@@ -248,15 +263,31 @@ def run_backtest(cfg: Config) -> dict:
     except Exception:
         extra = pd.DataFrame()
     h = _forward_returns(h, panel, cfg, extra)
-    h["score_use"], score_src = recompute_score(h, cfg)
+    # P0-1 真 as-of 回测：财务字段按 notice_date ≤ 快照日 匹配，晚于则回溯上一期，
+    # 重算价值/质量因子与综合分。面板缺失（无 fin_hist.csv）时退回旧口径并记录原因。
+    h, pit_stats = pit.apply_asof(h, cfg)
+    if pit_stats.get("enabled"):
+        h["score_use"] = pd.to_numeric(h["score_pit"], errors="coerce")
+        score_src = "pit"
+        print(f"      PIT：财务 as-of 覆盖 {pit_stats.get('coverage', 0):.0%}，"
+              f"回溯上一期 {pit_stats.get('backfilled', 0):.0%}，"
+              f"口径修正影响 {pit_stats.get('changed', 0):.0%} 行")
+    else:
+        h["score_use"], score_src = recompute_score(h, cfg)
     cost = float(cfg.bt_cost_per_side)
     cost_levels = tuple(getattr(cfg, "bt_cost_levels", (0.0, cost)))
+    all_dates = sorted(h["date"].dropna().unique())
 
     per: dict[int, dict] = {}
+    bench_label = benchmark.benchmark_label(cfg)
     for n in HORIZONS:
         fwd = f"fwd_{n}"
         if fwd not in h.columns:
             continue
+        bseries, bench_label = benchmark.forward_returns(all_dates, n, cfg)
+        if bseries is None:
+            bench_label = "打分池等权（指数缺失回退）"
+        pool_days = 0
         rows, ics, q5_sets = [], [], []
         for day, grp in h.groupby("date"):
             g = grp.dropna(subset=["score_use", fwd])
@@ -266,12 +297,29 @@ def run_backtest(cfg: Config) -> dict:
                                     labels=[1, 2, 3, 4, 5]))
             q = g.groupby("q5", observed=True)[fwd].mean()
             top, bot = q.get(5, np.nan), q.get(1, np.nan)
-            bench = float(g[fwd].mean())
+            bench_pool = float(g[fwd].mean())
             spread = (top - bot) if (pd.notna(top) and pd.notna(bot)) else np.nan
+            # P0-2 真实组合：行业配额截断 + 单票 3% 上限（不足留现金，现金收益 0）。
+            sel = select_top(g.sort_values("score_use", ascending=False)
+                             .assign(score_adj=g["score_use"]), cfg)
+            w = target_weights(sel, cfg)
+            fw = pd.to_numeric(sel[fwd], errors="coerce")
+            port = float((w * fw.fillna(0.0)).sum()) if len(sel) else np.nan
+            cash = float(max(0.0, 1.0 - w.sum()))
+            # P0-3 基准：中证全指（或 300/500 各半）。指数缺失的日期回退池等权并计数。
+            b = None
+            if bseries is not None:
+                b = bseries.get(pd.Timestamp(day))
+            if b is None or pd.isna(b):
+                b = bench_pool
+                pool_days += 1
             rows.append({"top": top, "bottom": bot, "spread": spread,
                          "spread_net": spread - 2 * cost if pd.notna(spread) else np.nan,
-                         "bench": bench,
-                         "excess": (top - bench) if pd.notna(top) else np.nan})
+                         "bench": b, "bench_pool": bench_pool,
+                         "port": port,
+                         "excess": (port - b) if pd.notna(port) else np.nan,
+                         "q5_excess": (top - b) if pd.notna(top) else np.nan,
+                         "cash": cash, "names": len(sel)})
             if g["score_use"].nunique() > 3:
                 ics.append(g["score_use"].corr(g[fwd], method="spearman"))
             q5_sets.append(set(g.loc[g["q5"] == 5, "code"].astype(str)))
@@ -298,8 +346,15 @@ def run_backtest(cfg: Config) -> dict:
             "spread_mean": float(res["spread"].mean()),
             "spread_net_mean": float(res["spread_net"].mean()),
             "bench_mean": float(res["bench"].mean()),
+            # 主指标：行业上限 + 单票 3% 的真实组合相对指数基准的超额
+            "port_mean": float(res["port"].mean()),
             "excess_mean": excess,
             "excess_net": excess - 2 * cost,
+            "q5_excess_mean": float(res["q5_excess"].mean()),
+            "cash_mean": float(res["cash"].mean()),
+            "port_names": float(res["names"].mean()),
+            "bench_label": bench_label,
+            "bench_pool_days": int(pool_days),
             "turnover": float(np.mean(turns)) if turns else float("nan"),
             "ic_mean": float(ic_all.mean()),
             "icir": float(ic_all.mean() / ic_all.std(ddof=0))
@@ -309,6 +364,7 @@ def run_backtest(cfg: Config) -> dict:
             "n_nonoverlap": int(len(ic_sub)),
             "hit_rate": float((res["spread"] > 0).mean()),
             "excess_hit": float((res["excess"] > 0).mean()),
+            "port_hit": float((res["excess"] > 0).mean()),
         }
 
     if not per:
@@ -327,6 +383,9 @@ def run_backtest(cfg: Config) -> dict:
         "cost_levels": [{"cost": c, "excess_net": main["excess_mean"] - 2 * c}
                         for c in cost_levels],
         "score_src": score_src,
+        "pit": pit_stats,
+        "benchmark": cfg.benchmark,
+        "benchmark_label": main.get("bench_label", bench_label),
         "wfp": weight_fingerprint(cfg),
         "fwd_src": "panel" if (panel is not None and not panel.empty) else "pool",
         "limit_excluded": (h.attrs or {}).get("limit_excluded", {}).get("excluded", 0),

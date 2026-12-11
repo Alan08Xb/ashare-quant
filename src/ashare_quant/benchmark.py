@@ -1,0 +1,151 @@
+"""基准指数（P0）：中证全指 / 沪深300+中证500 各半，供回测算真实超额。
+
+为什么换基准：原回测的「基准」是**打分池等权**——被清洗掉的 ST/次新/低成交额股
+天然是差股票，等权池本身就有正偏；拿策略组合减它，超额里混着「清洗规则」的贡献，
+不是选股 alpha。专业工具的基准是指数：中证全指 000985 覆盖全 A（含中小盘），
+和「全市场选股」的策略口径匹配；300/500 各半是可选的风格中性近似。
+
+实现：
+  - 东财 push2his kline，指数 secid = 1.000985 / 1.000300 / 1.000905，fqt=0（价格指数）；
+  - 落盘 data/static/index_hist.csv（date, code, close），带 6h 缓存；
+  - 前向收益按「快照日序列的位置」shift(-n)，与价格面板 fwd 同口径；
+  - 指数数据缺失 → 该日回退打分池等权，并在 backtest.json 里记 fallback 天数。
+  - 价格指数不含分红，策略超额会被轻微高估（A股股息率约 2%，20 日周期影响 <0.2pp）。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import sys
+import time
+
+import pandas as pd
+
+from .config import Config
+from .fetch import KLINE_MIRRORS, KLINE_URL, _get_json
+
+INDEX_FILE = "index_hist.csv"
+
+# key -> (展示名, [(指数代码, 权重)])
+BENCHMARKS: dict[str, tuple[str, list[tuple[str, float]]]] = {
+    "csi_all": ("中证全指", [("000985", 1.0)]),
+    "300500": ("沪深300/中证500各半", [("000300", 0.5), ("000905", 0.5)]),
+    "pool": ("打分池等权", []),
+}
+
+
+def index_path(cfg) -> str:
+    return os.path.join(cfg.static_dir, INDEX_FILE)
+
+
+def benchmark_label(cfg: Config | None = None, key: str | None = None) -> str:
+    cfg = cfg or Config()
+    k = (key or cfg.benchmark or "csi_all").lower()
+    return BENCHMARKS.get(k, BENCHMARKS["csi_all"])[0]
+
+
+def fetch_index_close(code: str, beg: str, end: str) -> pd.Series:
+    """单只指数日收盘（价格指数，不复权）。返回 index=日期 的 close。"""
+    data = _get_json(KLINE_URL, {
+        "secid": f"1.{code}", "klt": 101, "fqt": 0, "beg": beg, "end": end,
+        "fields1": "f1,f2,f3,f4,f5,f6", "fields2": "f51,f53",
+    }, retries=3, alt_urls=KLINE_MIRRORS, deadline=60).get("data")
+    if not data or not data.get("klines"):
+        return pd.Series(dtype=float)
+    rows = [k.split(",") for k in data["klines"]]
+    s = pd.Series({r[0]: float(r[1]) for r in rows if len(r) >= 2})
+    if s.empty:
+        return s
+    s.index = pd.to_datetime(s.index, errors="coerce")
+    return s[~s.index.isna()].sort_index()
+
+
+def load_closes(cfg) -> pd.DataFrame:
+    """读回指数收盘宽表（index=日期，columns=指数代码）。缺失返回空表。"""
+    try:
+        df = pd.read_csv(index_path(cfg), dtype={"code": str, "date": str})
+    except Exception:
+        return pd.DataFrame()
+    if df.empty or not {"date", "code", "close"}.issubset(df.columns):
+        return pd.DataFrame()
+    df["date"] = pd.to_datetime(df["date"].astype(str), format="%Y%m%d", errors="coerce")
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["date", "close"])
+    return df.pivot_table(index="date", columns="code", values="close", aggfunc="last")
+
+
+def refresh(cfg: Config, days: int = 500, force: bool = False) -> pd.DataFrame:
+    """刷新指数日线（带缓存；失败静默保留旧库，回测自动回退 pool 基准）。"""
+    p = index_path(cfg)
+    try:
+        if (not force and os.path.exists(p)
+                and (time.time() - os.path.getmtime(p)) < cfg.benchmark_cache_hours * 3600):
+            df = load_closes(cfg)
+            print(f"      基准指数缓存有效（{df.shape[1] if not df.empty else 0} 只），跳过刷新",
+                  file=sys.stderr)
+            return df
+    except Exception:
+        pass
+    end = dt.date.today()
+    beg = end - dt.timedelta(days=days)
+    codes = sorted({c for _, comps in BENCHMARKS.values() for c, _ in comps})
+    rows = []
+    for code in codes:
+        try:
+            s = fetch_index_close(code, beg.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
+        except Exception as e:
+            print(f"      !! 基准 {code} 拉取失败（{type(e).__name__}: {e}）", file=sys.stderr)
+            continue
+        if s.empty:
+            print(f"      !! 基准 {code} 返回空（代码/接口变更？）", file=sys.stderr)
+            continue
+        rows += [{"date": d.strftime("%Y%m%d"), "code": code, "close": float(v)}
+                 for d, v in s.items()]
+    if not rows:
+        print("      !! 基准指数刷新失败，沿用旧库", file=sys.stderr)
+        return load_closes(cfg)
+    new = pd.DataFrame(rows)
+    old_path = p
+    try:
+        old = pd.read_csv(old_path, dtype={"date": str, "code": str})
+        new = pd.concat([old, new], ignore_index=True)
+    except Exception:
+        pass
+    new = new.drop_duplicates(subset=["date", "code"], keep="last").sort_values(
+        ["date", "code"])
+    os.makedirs(cfg.static_dir, exist_ok=True)
+    new.to_csv(old_path, index=False, encoding="utf-8-sig")
+    print(f"      基准指数：{new['code'].nunique()} 只 / {len(new)} 行")
+    return load_closes(cfg)
+
+
+def forward_returns(dates, n: int, cfg: Config | None = None):
+    """快照日序列上的基准前向收益。
+
+    dates: 快照日（datetime 或 YYYYMMDD）；n: 前向快照日数（与 fwd_n 同口径）。
+    返回 (Series index=日期, float)，无指数数据时 (None, label)。
+    """
+    cfg = cfg or Config()
+    key = (cfg.benchmark or "csi_all").lower()
+    label, comps = BENCHMARKS.get(key, BENCHMARKS["csi_all"])
+    if not comps:
+        return None, label
+    closes = load_closes(cfg)
+    if closes.empty:
+        return None, label
+    idx = pd.DatetimeIndex(sorted({pd.Timestamp(d).normalize() for d in dates}))
+    if len(idx) == 0:
+        return None, label
+    acc = pd.Series(0.0, index=idx, dtype=float)
+    wsum = pd.Series(0.0, index=idx, dtype=float)
+    for code, w in comps:
+        if code not in closes.columns:
+            continue
+        s = closes[code].reindex(idx, method="ffill")
+        fwd = s.shift(-n) / s - 1.0
+        ok = fwd.notna()
+        acc.loc[ok] += w * fwd.loc[ok]
+        wsum.loc[ok] += w
+    out = (acc / wsum).where(wsum > 0)
+    return out, label

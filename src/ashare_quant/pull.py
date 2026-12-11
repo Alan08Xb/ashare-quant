@@ -26,6 +26,8 @@ from .factors import (add_momentum_columns, annualized_vol, attribution_block,
 from .fetch import fetch_pool_kline_stats, fetch_snapshot
 from . import history
 from . import staticdb
+from . import benchmark
+from . import pit
 from .staticdb import save_static
 from .universe import clean_universe, industry_stats
 from . import core
@@ -174,6 +176,16 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         uni = staticdb.merge_aux(uni, aux)
     except Exception as e:
         print(f"      !! 辅助因子合并失败（{type(e).__name__}: {e}），跳过", file=sys.stderr)
+    # P0 回测数据源：PIT 财务面板（按披露日回溯）+ 基准指数（中证全指）。
+    # 都有本地缓存、失败静默沿用旧库，绝不阻塞当日出榜。
+    for _name, _fn in (("PIT 财务面板", lambda: pit.refresh(cfg)),
+                       ("基准指数", lambda: benchmark.refresh(cfg))):
+        try:
+            _fn()
+        except Exception as e:
+            print(f"      !! {_name}刷新失败（{type(e).__name__}: {e}），沿用旧库",
+                  file=sys.stderr)
+
     first_pass = compute_factors(uni, cfg, vol_map)
     cand = first_pass.sort_values("rank").head(max(cfg.top_n, cfg.deep_top))
 
@@ -213,10 +225,14 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         "merge_lowrisk": cfg.merge_lowrisk,
         "size_neutral": cfg.size_neutral, "topn": cfg.top_n,
         "industry_cap": cfg.industry_cap_ratio,
+        "max_weight": cfg.max_weight,
+        "benchmark": cfg.benchmark,
+        "benchmark_label": benchmark.benchmark_label(cfg),
         "vol_days": cfg.vol_days, "fund_bonus_new": cfg.fund_bonus_new,
         "w_margin": cfg.w_margin, "w_holder": cfg.w_holder,
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
         "wfp": wfp,
+        "pit": (bt or {}).get("pit"),
         "degraded": False,
     }
     # 标定纪律（实测方差占比/因子相关/偏离告警）+ 数据完整度（K线覆盖/财报期）

@@ -353,6 +353,23 @@ class Config:
         self.roe_clamp_min: float = _env("ROE_CLAMP_MIN", -50.0)
         self.roe_clamp_max: float = _env("ROE_CLAMP_MAX", 100.0)
 
+        # ---- 组合约束（P0，2026-12）----
+        # 单票权重上限：等权 Top50 = 2%/只，本不触顶；但它保证小 Top（TOPN<34）与
+        # 行业配额缩放后不会出现单票超配。上限之外的资金留现金（收益按 0 计）。
+        self.max_weight: float = _env("MAX_WEIGHT", 0.03)
+        # 基准（P0）：csi_all=中证全指 000985（默认，覆盖全 A 含中小盘）；
+        # 300500=沪深300 与 中证500 各半（0.5/0.5 日频再平衡近似）；pool=旧口径
+        # （打分池等权），仅当指数数据缺失时自动回退。
+        self.benchmark: str = (os.environ.get("BENCHMARK") or "csi_all").strip().lower()
+
+        # ---- point-in-time 财务对齐（P0，2026-12）----
+        # 回测按「notice_date ≤ 快照日」取当时已披露的财报；晚于快照日的自动回溯
+        # 上一期。财务面板由 NAS 拉取任务从东财业绩报表 + 资产负债表批量落盘。
+        self.pit_enabled: bool = _env("PIT_ENABLED", True)
+        self.pit_periods: int = _env("PIT_PERIODS", 8)       # 回看报告期数（8 期=2 年）
+        self.pit_cache_hours: float = _env("PIT_CACHE_HOURS", 20.0)
+        self.benchmark_cache_hours: float = _env("BENCHMARK_CACHE_HOURS", 6.0)
+
         # ---- 当日数据仓库新鲜度（2026-12 收紧）----
         # 触发条件：当日 + eastmoney + success + 更新时间距今 ≤ FRESH_WINDOW_HOURS
         # + 更新时间在北京时间当日 09:45 之后（开盘后 15 分钟才认新鲜）。
