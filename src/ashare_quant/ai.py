@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import requests
 
@@ -344,19 +345,8 @@ def _context(meta: dict, top: list[dict], cfg: Config) -> str:
 
 # ---------------- AI 调用 ----------------
 
-def _call(cfg: Config, prompt: str) -> str:
-    url = cfg.ai_base_url.rstrip("/") + "/chat/completions"
-    r = requests.post(
-        url,
-        headers={"Authorization": f"Bearer {cfg.ai_api_key}", "Content-Type": "application/json"},
-        json={"model": cfg.ai_model,
-              "messages": [{"role": "system", "content": _SYSTEM},
-                           {"role": "user", "content": prompt}],
-              "temperature": cfg.ai_temperature, "max_tokens": cfg.ai_max_tokens},
-        timeout=cfg.ai_timeout,
-    )
-    r.raise_for_status()
-    data = r.json()
+def _parse_content(data: dict, cfg: Config) -> str:
+    """非流式响应 → 正文。保留 v7 的校验与推理模型兜底逻辑。"""
     try:
         choice = data["choices"][0]
         msg = choice["message"]
@@ -382,6 +372,90 @@ def _call(cfg: Config, prompt: str) -> str:
     if not content:
         raise RuntimeError(f"模型返回空内容: finish_reason={choice.get('finish_reason')}, message字段={list(msg)}")
     return content.strip()
+
+
+def _stream_content(r: "requests.Response", deadline: float) -> str:
+    """SSE 流式累积 content：每收到一个 chunk 就是一次活跃心跳，
+    读超时只按单 chunk 计（15s），总时长由调用方 deadline（=ai_timeout）兜底。
+    解决长生成在非流式下 300s 无首字节被整体 Read timed out 的根因。"""
+    parts: list[str] = []
+    for line in r.iter_lines(decode_unicode=True):
+        if time.time() > deadline:
+            raise TimeoutError(f"流式生成总时长超过预算（{int(cfg_ai_timeout_budget())}s）")
+        if not line:
+            continue
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            obj = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        ch = obj.get("choices") or []
+        if not ch:
+            continue
+        delta = ch[0].get("delta") or {}
+        c = delta.get("content")
+        if isinstance(c, str) and c:
+            parts.append(c)
+    return "".join(parts).strip()
+
+
+_AI_TIMEOUT_BUDGET: int = 300
+
+
+def cfg_ai_timeout_budget() -> int:
+    return _AI_TIMEOUT_BUDGET
+
+
+def _chat_once(cfg: Config, payload: dict, stream: bool) -> str:
+    """单次 POST（流式或非流式）。总预算 = ai_timeout，超时抛 TimeoutError。"""
+    url = cfg.ai_base_url.rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {cfg.ai_api_key}", "Content-Type": "application/json"}
+    budget = int(getattr(cfg, "ai_timeout", 90) or 90)
+    global _AI_TIMEOUT_BUDGET
+    _AI_TIMEOUT_BUDGET = budget
+    deadline = time.time() + budget
+    if stream:
+        payload = dict(payload, stream=True)
+        r = requests.post(url, headers=headers, json=payload, stream=True,
+                          timeout=(min(30, max(5, budget // 4)), 15))
+        r.raise_for_status()
+        return _stream_content(r, deadline)
+    r = requests.post(url, headers=headers, json=payload, timeout=budget)
+    r.raise_for_status()
+    return _parse_content(r.json(), cfg)
+
+
+def _call(cfg: Config, prompt: str) -> str:
+    payload = {"model": cfg.ai_model,
+               "messages": [{"role": "system", "content": _SYSTEM},
+                            {"role": "user", "content": prompt}],
+               "temperature": cfg.ai_temperature, "max_tokens": cfg.ai_max_tokens}
+    stream = bool(getattr(cfg, "ai_stream", True))
+    last: Exception | None = None
+    for attempt in range(2):
+        t0 = time.time()
+        try:
+            return _chat_once(cfg, payload, stream)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                requests.exceptions.HTTPError) as e:
+            elapsed = time.time() - t0
+            last = e
+            # 只对「快速失败」重试：>30s 的读超时=服务慢/排队，重试大概率再白等 5 分钟，
+            # 直接放弃走降级；4xx（401/404/模型下线）重试无意义。
+            if isinstance(e, requests.exceptions.Timeout) and elapsed > 30:
+                break
+            if isinstance(e, requests.exceptions.HTTPError) and e.response is not None \
+                    and e.response.status_code < 500:
+                break
+            print(f"[ai] 网络异常（第{attempt + 1}次重试，已等{elapsed:.0f}s）：{e}", file=sys.stderr)
+            time.sleep(2)
+    assert last is not None
+    raise last
 
 
 _JSON_RE = re.compile(r"\{.*\}", re.S)
@@ -868,6 +942,29 @@ def multi_role(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> st
             + "\n\n### AI 交易员·风控终审\n\n" + final)
 
 
+def digest_fallback(cfg: Config, top: list[dict], deep: list[dict]) -> str:
+    """AI 服务不可用时的程序规则摘要（零网络）：档位计数 + 程序 TOP10 事实行。
+
+    保证用户收不到一坨异常堆栈；事实与档位全部由程序计算、可复现。
+    """
+    groups = grade_groups(top, deep, cfg)
+    n = {k: len(v) for k, v in groups.items()}
+    lines = ["### ⚠ AI 解读暂不可用（模型服务超时/无响应），以下为程序规则摘要（无 AI 判断）",
+             f"- 优质 {n['优质']} 只 / 一般 {n['一般']} 只 / 有雷 {n['有雷']} 只（规则档位，可复现）",
+             "- 规则判雷口径：ROE<0 / 经营现金流<0 / 负债>70% / 商誉>20% / 净利同比<-20%；",
+             "- 利润质量红线：扣非/归母 <70% 或（投资+公允）/归母 >50% → 利润非主营，分数再高也要人工核对。"]
+    focus = program_focus(top, deep, cfg)
+    if focus:
+        lines.append("")
+        lines.append(f"### 程序 TOP{len(focus)}（档位优先、精调分降序）")
+        for i, r in enumerate(focus, 1):
+            lines.append(_facts_line(i, r, cfg))
+    lines.append("")
+    lines.append("（AI 服务恢复后重跑 `python -m ashare_quant ai` 可补完整解读；"
+                 "以上事实与档位均由程序计算，可自行核对原始财报。）")
+    return "\n".join(lines)
+
+
 def ai_interpret(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> str:
     if not cfg.ai_api_key or not top:
         return ""
@@ -876,7 +973,13 @@ def ai_interpret(cfg: Config, top: list[dict], deep: list[dict], meta: dict) -> 
             return multi_role(cfg, top, deep, meta)
         return digest(cfg, top, deep, meta)
     except Exception as e:
-        return f"（AI 解读失败：{e}）"
+        # 失败不再把异常堆栈当解读推给用户：降级为程序规则摘要（摘要也失败则留空=不发 AI 卡）
+        print(f"[ai] AI 解读失败，降级为程序摘要：{type(e).__name__}: {e}", file=sys.stderr)
+        try:
+            return digest_fallback(cfg, top, deep)
+        except Exception as e2:
+            print(f"[ai] 规则摘要生成也失败：{e2}", file=sys.stderr)
+            return ""
 
 
 def write_ai_report(cfg: Config, text: str) -> str:

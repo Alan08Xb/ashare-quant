@@ -17,6 +17,7 @@ jobs:
           AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
           AI_MODEL: ${{ secrets.AI_MODEL }}
         run: |
+          pip install requests -q
           python - <<'PY'
           import json, os, time, requests
           base = os.environ.get("AI_BASE_URL", "").rstrip("/")

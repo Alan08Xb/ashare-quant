@@ -283,6 +283,9 @@ class Config:
         # "优质/一般"档位翻来覆去。AI 卡一致性优先于文采）
         self.ai_temperature: float = _env("AI_TEMPERATURE", 0.0)
         self.ai_timeout: int = _env("AI_TIMEOUT", 90)
+        # 流式请求（默认开）：SSE chunk 到达即续期，长生成不再被「300s 无首字节」整体
+        # Read timed out；总时长仍由 ai_timeout 兜底。个别不兼容服务可 AI_STREAM=0 关掉。
+        self.ai_stream: bool = _env("AI_STREAM", True)
         # 推理模型（deepseek-reasoner/nemotron-bolt 等）思考过程很长，max_tokens 太小
         # 会被思考吃光导致 content 为空——给足输出预算（默认 8192，可调 AI_MAX_TOKENS）。
         self.ai_max_tokens: int = _env("AI_MAX_TOKENS", 8192)
