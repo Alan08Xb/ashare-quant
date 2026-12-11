@@ -77,6 +77,11 @@ def _clip(s, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _clip_t(s, n: int) -> str:
+    """截断并去掉结尾标点，避免与渲染时的「；」拼接成「。；」。"""
+    return re.sub(r"[。；;，,、.\s]+$", "", _clip(s, n))
+
+
 # ---------------- 规则分档（2026-12-11 修量纲） ----------------
 
 def _fnum(x) -> float | None:
@@ -491,8 +496,8 @@ def _schema1(cfg: Config) -> str:
         '  "top_program": [{"code":"6位代码","why":"为什么它配得上程序前十（≤60字）",'
         '"edge":"它相对同期其他票独有的优势（≤40字）","risk":"最大风险（≤40字）",'
         '"invalid":"作废条件：价格/财报口径（≤40字）"}],\n'
-        '  "top_ai": [{"code":"6位代码","why":"你为什么把它放进自己的前十（≤60字）",'
-        '"vs":"与程序排名的分歧点（≤40字）","chip":"筹码/趋势特征（≤50字）",'
+        '  "top_ai": [{"code":"6位代码","why":"为什么进你的前十（只写基本面理由，不写筹码/价格）",'
+        '"vs":"与程序排名的分歧点（≤40字）","chip":"筹码/趋势特征（≤50字，别重复 why）",'
         '"buy":"买点/止损/作废条件（≤50字）"}]\n'
         "}\n"
         f"top_program 必须覆盖程序前十（不足 {cfg.ai_focus_n} 只时给全部），只允许用事实包里出现的 code；"
@@ -535,8 +540,8 @@ def _prompt1(meta: dict, top: list[dict], deep: list[dict], cfg: Config) -> str:
         "edge 写它相对同批票的独有优势，risk 写最大风险，invalid 写作可验证的作废条件"
         "（跌破某价位/某财报口径恶化）。\n"
         "4. top_ai 是你自己的前十：从全榜 50 只里挑，优先程序十名以后，也可以从规则判『有雷』"
-        "里挑你认为误判的（必须用事实包数字说明为什么规则口径失效）。why 写为什么，vs 写与程序"
-        "排序的分歧点，chip 写筹码/趋势特征（获利盘、成本线、量能），buy 写买点/止损/作废条件。"
+        "里挑你认为误判的（必须用事实包数字说明为什么规则口径失效）。why 只写基本面理由"
+        "（不写筹码/价格），vs 写与程序排序的分歧点，chip 写筹码/趋势特征，buy 写买点/止损/作废条件。"
         "与 top_program 重合的不要在 top_ai 重复。\n"
         "5. 禁止：编造数字、引用外部新闻、写『注意风险/值得关注/或将』这类空话、"
         "重复表格里已有的价格罗列。\n\n"
@@ -628,12 +633,12 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
         d = dmap.get(cc) or {}
         return f"现价{_num(t.get('price'))}｜{grade_of(cc)}｜规则建议{d.get('rec', '—')}"
 
-    out = ["### AI 核心结论", _clip(obj1.get("verdict"), 300), "",
+    out = ["### AI 核心结论", _clip_t(obj1.get("verdict"), 300), "",
            f"- 优质 {n['优质']} 只 / 一般 {n['一般']} 只 / 有雷 {n['有雷']} 只（规则档位，可复现）",
-           f"- 优质：{_clip(obj1.get('good'), 300)}",
-           f"- 有雷：{_clip(obj1.get('warn'), 300)}"]
+           f"- 优质：{_clip_t(obj1.get('good'), 300)}",
+           f"- 有雷：{_clip_t(obj1.get('warn'), 300)}"]
     if obj1.get("strategy"):
-        out += ["", "### 交易策略（技术/筹码视角）", _clip(obj1.get("strategy"), 320)]
+        out += ["", "### 交易策略（技术/筹码视角）", _clip_t(obj1.get("strategy"), 320)]
 
     focus = {r["code"] for r in program_focus(top, deep, cfg)}
     tp = [it for it in (obj1.get("top_program") or []) if isinstance(it, dict)
@@ -644,13 +649,13 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
             c = str(it["code"]).zfill(6)
             out.append(f"**{i}. {nm(c)}** {px(c)}")
             if it.get("why"):
-                out.append(f"- 入选：{_clip(it['why'], 120)}")
+                out.append(f"- 入选：{_clip_t(it['why'], 120)}")
             if it.get("edge"):
-                out.append(f"- 独有：{_clip(it['edge'], 80)}")
+                out.append(f"- 独有：{_clip_t(it['edge'], 80)}")
             if it.get("risk"):
-                out.append(f"- 风险：{_clip(it['risk'], 80)}")
+                out.append(f"- 风险：{_clip_t(it['risk'], 80)}")
             if it.get("invalid"):
-                out.append(f"- 作废：{_clip(it['invalid'], 80)}")
+                out.append(f"- 作废：{_clip_t(it['invalid'], 80)}")
 
     # AI 推荐 TOP：与程序前十重合的过滤（重复保留其一=程序段）
     seen = set(focus)
@@ -667,9 +672,9 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
         out += ["", f"### 基本面解读 · AI 推荐 TOP{len(ta)}"]
         for it in ta:
             c = str(it["code"]).zfill(6)
-            line = f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 120)}"
+            line = f"- **{nm(c)}** {px(c)}：{_clip_t(it.get('why'), 120)}"
             if it.get("vs"):
-                line += f"（分歧：{_clip(it['vs'], 80)}）"
+                line += f"（分歧：{_clip_t(it['vs'], 80)}）"
             out.append(line)
 
         deep_lines = []
@@ -677,9 +682,9 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
             c = str(it["code"]).zfill(6)
             parts = []
             if it.get("chip"):
-                parts.append(f"筹码/趋势：{_clip(it['chip'], 100)}")
+                parts.append(f"筹码/趋势：{_clip_t(it['chip'], 100)}")
             if it.get("buy"):
-                parts.append(f"买点/止损：{_clip(it['buy'], 100)}")
+                parts.append(f"买点/止损：{_clip_t(it['buy'], 100)}")
             if parts:
                 deep_lines.append(f"- **{nm(c)}**：{'；'.join(parts)}")
         if deep_lines:
@@ -693,7 +698,7 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
         o2 = _dedupe_three(obj2)
         for key, title, conflict in (
                 ("golden", "黄金坑（好基本面+好筹码+好周期）", "有雷"),
-                ("watch", "买入观察（等信号）", None),
+                ("watch", "买入观察（等信号）", "有雷"),
                 ("trap", "雷区（不碰）", "优质")):
             items = [it for it in (o2.get(key) or []) if isinstance(it, dict)
                      and str(it.get("code", "")).zfill(6) in tmap][:5]
@@ -702,7 +707,7 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
             out += ["", f"### 交易员·风控终审 · {title}"]
             for it in items:
                 c = str(it["code"]).zfill(6)
-                line = f"- **{nm(c)}** {px(c)}：{_clip(it.get('why'), 100)}"
+                line = f"- **{nm(c)}** {px(c)}：{_clip_t(it.get('why'), 100)}"
                 if conflict and grade_of(c) == conflict:
                     line += f"（⚠ 规则判{conflict}，AI 认为口径失效）"
                 out.append(line)
@@ -710,12 +715,12 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
         disc = [str(x) for x in (o2.get("discipline") or [])][:7]
         if disc:
             out += ["", "### 纪律清单（执行层面铁律）"]
-            out += [f"- {_clip(x, 40)}" for x in disc]
+            out += [f"- {_clip_t(x, 40)}" for x in disc]
 
         if o2.get("trap_check"):
-            out += ["", "### 黄金坑 vs 价值陷阱 判别", _clip(o2.get("trap_check"), 300)]
+            out += ["", "### 黄金坑 vs 价值陷阱 判别", _clip_t(o2.get("trap_check"), 300)]
         if o2.get("blindspots"):
-            out += ["", "### 数据边界", _clip(o2.get("blindspots"), 240)]
+            out += ["", "### 数据边界", _clip_t(o2.get("blindspots"), 240)]
     else:
         out += ["", "### 交易员·风控终审",
                 "（本次 AI 终审未生成；规则档位见结论与表格。）"]
