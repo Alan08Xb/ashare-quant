@@ -129,6 +129,19 @@ def test_render_dedups_ai_top_against_program_top():
     assert outside in md
 
 
+def test_render_defaults_when_stage2_sparse():
+    """终审 AI 漏 discipline/trap_check/blindspots 时，程序兜底三段必须常驻。"""
+    top = [_stock_row(name="鸿富诚", code="301716", price=10.0)]
+    deep = [dict(top[0])]
+    obj1 = {"verdict": "v", "strategy": "s", "good": "g", "warn": "w",
+           "top_program": [], "top_ai": []}
+    o2 = {"golden": [{"code": "301716", "why": "x"}]}
+    md = _render_digest(obj1, o2, top, deep, Config())
+    assert "纪律清单" in md
+    assert "黄金坑 vs 价值陷阱 判别" in md
+    assert "数据边界" in md
+
+
 def test_digest_length_cap(monkeypatch):
     """超长 AI 输出必须被截断回 ai_digest_chars 以内。"""
     cfg = Config()

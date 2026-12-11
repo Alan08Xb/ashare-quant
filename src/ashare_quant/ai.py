@@ -41,6 +41,28 @@ _DATA_NOTE = (
     "没有的字段显示 —，不要猜测，也不要当作 0。"
 )
 
+# 终审阶段的程序兜底文本：AI 漏字段时这三块也必须在（用户要求常驻）。
+_DISCIPLINE_DEFAULT = [
+    "单票不超一成仓，分批三次建仓",
+    "止损设主力成本下3%或破20日线，无条件执行",
+    "扣非/归母<70% 或（投资+公允）/归母>50% 不碰",
+    "价高于主力成本10%以上不追高，等回踩",
+    "单日量比>1且收阴，仓位减半",
+    "财报以最新披露一期为准，结论自行核对原始财报",
+]
+
+_TRAP_CHECK_DEFAULT = (
+    "黄金坑=好基本面(高ROE+现金/净利>1+低负债)+好筹码(获利盘低/价低成本线)+好周期(底部边际改善)，"
+    "可分批左侧潜伏并严守止损；"
+    "价值陷阱=坏基本面(扣非弱/商誉高/负债高)+坏筹码(获利盘高、主力派发)+坏周期(结构下行)，"
+    "无论跌多深不碰。形态像不等于便宜，先核利润质量与筹码再谈位置。"
+)
+
+_BLINDSPOTS_DEFAULT = (
+    "财务为最新披露一期累计口径，行情为当日快照；覆盖与数据时效见报告表格，"
+    "关键结论必须自行核对原始财报。"
+)
+
 # 固定判据（用户定稿，必须原样进 prompt；这两条是解读的价值观锚）
 _RULES = (
     "【固定判据·黄金坑】好基本面（高ROE+强现金流+低负债）+ 好筹码（主力浮亏吸筹+缩量止跌）"
@@ -712,15 +734,14 @@ def _render_digest(obj1: dict, obj2: dict | None, top: list[dict], deep: list[di
                     line += f"（⚠ 规则判{conflict}，AI 认为口径失效）"
                 out.append(line)
 
-        disc = [str(x) for x in (o2.get("discipline") or [])][:7]
-        if disc:
-            out += ["", "### 纪律清单（执行层面铁律）"]
-            out += [f"- {_clip_t(x, 40)}" for x in disc]
+        disc = [str(x) for x in (o2.get("discipline") or [])][:7] or _DISCIPLINE_DEFAULT
+        out += ["", "### 纪律清单（执行层面铁律）"]
+        out += [f"- {_clip_t(x, 40)}" for x in disc]
 
-        if o2.get("trap_check"):
-            out += ["", "### 黄金坑 vs 价值陷阱 判别", _clip_t(o2.get("trap_check"), 300)]
-        if o2.get("blindspots"):
-            out += ["", "### 数据边界", _clip_t(o2.get("blindspots"), 240)]
+        out += ["", "### 黄金坑 vs 价值陷阱 判别",
+                _clip_t(o2.get("trap_check") or _TRAP_CHECK_DEFAULT, 300)]
+        out += ["", "### 数据边界",
+                _clip_t(o2.get("blindspots") or _BLINDSPOTS_DEFAULT, 240)]
     else:
         out += ["", "### 交易员·风控终审",
                 "（本次 AI 终审未生成；规则档位见结论与表格。）"]
