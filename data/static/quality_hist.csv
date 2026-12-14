@@ -1,0 +1,2 @@
+﻿date,rows,price_missing,stopped,pe_le0,pct_outlier,px_chk_fail,ind_n,med_pe,med_pb,med_roe,med_mktcap,med_amount,miss_amt20,miss_turnover20,verdict,warns,miss_price,miss_prev_close,miss_amount,miss_turnover,miss_pe,miss_pb,miss_roe,miss_debt,miss_np_yoy,miss_mktcap,miss_floatcap,miss_ret_120,miss_ret_20,med_floatcap,med_amt20
+20261214,5567,0.0618,0.0618,0.2508,0,0,129,22.37,2.3,3.07,5693125967.0,33019817.5,,,ok,,0.0618,0.0004,0.0618,0.0,0.0609,0.0609,0.0607,0.0607,0.0607,0.0604,0.0605,,,4913020517.5,

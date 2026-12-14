@@ -1,0 +1,143 @@
+{
+  "source": "eastmoney",
+  "universe": "5567 → 清洗 3241 → 可交易 2403 只 | 行业数 126 | 市值中位数 60 亿",
+  "universe_rows": 5567,
+  "clean_rows": 3241,
+  "scored_rows": 2403,
+  "w_value": 0.3,
+  "w_quality": 0.4,
+  "w_momentum": 0.15,
+  "w_lowvol": 0.15,
+  "w_liquidity": 0.0,
+  "w_lowrisk": null,
+  "merge_lowrisk": false,
+  "size_neutral": true,
+  "topn": 50,
+  "industry_cap": 0.2,
+  "max_weight": 0.03,
+  "benchmark": "csi500",
+  "benchmark_label": "中证500",
+  "vol_days": 60,
+  "fund_bonus_new": 0.125,
+  "w_margin": 0.0,
+  "w_holder": 0.0,
+  "exclude_industry": "地产,房地产",
+  "wfp": "4cc315ca",
+  "pit": {
+    "enabled": true,
+    "rows": 28412,
+    "coverage": 1.0,
+    "changed": 0.0005,
+    "lag_days": 37.0,
+    "backfilled": 0.0,
+    "lookahead": 0.0,
+    "periods": 8
+  },
+  "degraded": false,
+  "var_attr": {
+    "f_value": 0.4147,
+    "f_quality": 0.3355,
+    "f_momentum": 0.1868,
+    "f_lowvol": 0.2403
+  },
+  "target": {
+    "f_value": 0.3,
+    "f_quality": 0.4,
+    "f_momentum": 0.15,
+    "f_margin": 0.0,
+    "f_holder": 0.0,
+    "f_lowvol": 0.15,
+    "f_liquidity": 0.0
+  },
+  "factor_corr": {
+    "f_value|f_quality": 0.088,
+    "f_value|f_momentum": 0.185,
+    "f_value|f_lowvol": 0.559,
+    "f_value|f_liquidity": 0.369,
+    "f_quality|f_momentum": -0.039,
+    "f_quality|f_lowvol": -0.106,
+    "f_quality|f_liquidity": -0.095,
+    "f_momentum|f_lowvol": 0.269,
+    "f_momentum|f_liquidity": 0.139,
+    "f_lowvol|f_liquidity": 0.673
+  },
+  "var_attr_warn": [
+    "f_lowvol"
+  ],
+  "kline_coverage": 1.0,
+  "shadow": {
+    "enabled": true,
+    "corr": 0.9801,
+    "overlap_top": 40,
+    "top_n": 50,
+    "rows": 2403,
+    "lowvol_corr_value": 0.565,
+    "lowvol_corr_value_orth": 0.023
+  },
+  "data_quality": {
+    "verdict": "ok",
+    "warns": [],
+    "metrics": {
+      "date": "20261214",
+      "rows": 5567,
+      "price_missing": 0.0618,
+      "price_missing_n": 344,
+      "stopped": 0.0618,
+      "stopped_n": 344,
+      "pe_le0": 0.2508,
+      "pe_le0_n": 1396,
+      "pct_outlier": 0,
+      "px_chk_fail": 0,
+      "ind_n": 129,
+      "miss": {
+        "price": 0.0618,
+        "prev_close": 0.0004,
+        "amount": 0.0618,
+        "turnover": 0.0,
+        "pe": 0.0609,
+        "pb": 0.0609,
+        "roe": 0.0607,
+        "debt": 0.0607,
+        "np_yoy": 0.0607,
+        "mktcap": 0.0604,
+        "floatcap": 0.0605
+      },
+      "med": {
+        "pe": 22.37,
+        "pb": 2.3,
+        "roe": 3.07,
+        "mktcap": 5693125967.0,
+        "floatcap": 4913020517.5,
+        "amount": 33019817.5
+      }
+    }
+  },
+  "paper": {
+    "ok": false,
+    "recorded_days": 2,
+    "settled_days": 0,
+    "records": 0,
+    "horizon": 20,
+    "pending": 2,
+    "next_settle": ""
+  },
+  "provenance": {
+    "env": {
+      "python": "3.14.9",
+      "numpy": "2.5.4",
+      "pandas": "3.1.1",
+      "platform": "Linux-6.18.18.c1274-trim-x86_64-with-glibc2.41",
+      "scipy": "1.18.1",
+      "requests": "2.34.2",
+      "code_sha": "ca094dd-dirty"
+    },
+    "cfg_hash": "e3e84213b700",
+    "input_hash": "e58da9d96e47d90fa11a99e30eaba88b4ada476eba2051c54c2183e4d06dec21",
+    "input_rows": 2403,
+    "output_hash": "1ac8dca61ebd69d5638cfa80adb0ede2ca26f1cd8d3adb9b29ad3ead5968f914",
+    "output_n": 50
+  },
+  "report_period": "2026Q3",
+  "report_date": "2026-09-30",
+  "notice_date_max": "2026-11-13"
+}
