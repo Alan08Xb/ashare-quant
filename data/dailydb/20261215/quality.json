@@ -1,0 +1,40 @@
+{
+  "day": "20261215",
+  "generated": "2026-12-15T10:42:49",
+  "verdict": "ok",
+  "warns": [],
+  "metrics": {
+    "date": "20261215",
+    "rows": 5568,
+    "price_missing": 0.062,
+    "price_missing_n": 345,
+    "stopped": 0.062,
+    "stopped_n": 345,
+    "pe_le0": 0.2579,
+    "pe_le0_n": 1436,
+    "pct_outlier": 0,
+    "px_chk_fail": 0,
+    "ind_n": 129,
+    "miss": {
+      "price": 0.062,
+      "prev_close": 0.0004,
+      "amount": 0.062,
+      "turnover": 0.0,
+      "pe": 0.0609,
+      "pb": 0.0609,
+      "roe": 0.0607,
+      "debt": 0.0607,
+      "np_yoy": 0.0607,
+      "mktcap": 0.0609,
+      "floatcap": 0.0612
+    },
+    "med": {
+      "pe": 21.76,
+      "pb": 2.25,
+      "roe": 3.00325,
+      "mktcap": 5508077565.0,
+      "floatcap": 4739919038.0,
+      "amount": 25321200.0
+    }
+  }
+}
