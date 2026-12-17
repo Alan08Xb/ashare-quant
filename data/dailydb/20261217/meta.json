@@ -1,9 +1,9 @@
 {
   "source": "eastmoney",
-  "universe": "5568 → 清洗 3420 → 可交易 3257 只 | 行业数 126 | 市值中位数 61 亿",
+  "universe": "5568 → 清洗 2782 → 可交易 2480 只 | 行业数 124 | 市值中位数 68 亿",
   "universe_rows": 5568,
-  "clean_rows": 3420,
-  "scored_rows": 3257,
+  "clean_rows": 2782,
+  "scored_rows": 2480,
   "w_value": 0.3,
   "w_quality": 0.4,
   "w_momentum": 0.15,
@@ -25,20 +25,20 @@
   "wfp": "4cc315ca",
   "pit": {
     "enabled": true,
-    "rows": 31669,
+    "rows": 34149,
     "coverage": 1.0,
     "changed": 0.0004,
-    "lag_days": 38.0,
+    "lag_days": 40.0,
     "backfilled": 0.0,
     "lookahead": 0.0,
     "periods": 8
   },
   "degraded": false,
   "var_attr": {
-    "f_value": 0.3722,
-    "f_quality": 0.4329,
-    "f_momentum": 0.1677,
-    "f_lowvol": 0.0447
+    "f_value": 0.3861,
+    "f_quality": 0.3828,
+    "f_momentum": 0.1842,
+    "f_lowvol": 0.155
   },
   "target": {
     "f_value": 0.3,
@@ -50,75 +50,73 @@
     "f_liquidity": 0.0
   },
   "factor_corr": {
-    "f_value|f_quality": 0.122,
-    "f_value|f_momentum": 0.09,
-    "f_value|f_lowvol": 0.202,
-    "f_value|f_liquidity": 0.121,
-    "f_quality|f_momentum": -0.007,
-    "f_quality|f_lowvol": -0.001,
-    "f_quality|f_liquidity": 0.012,
-    "f_momentum|f_lowvol": 0.055,
-    "f_momentum|f_liquidity": 0.0,
+    "f_value|f_quality": 0.115,
+    "f_value|f_momentum": 0.134,
+    "f_value|f_lowvol": 0.36,
+    "f_value|f_liquidity": 0.186,
+    "f_quality|f_momentum": -0.02,
+    "f_quality|f_lowvol": -0.054,
+    "f_quality|f_liquidity": -0.081,
+    "f_momentum|f_lowvol": 0.261,
+    "f_momentum|f_liquidity": 0.144,
     "f_lowvol|f_liquidity": 0.607
   },
-  "var_attr_warn": [
-    "f_lowvol"
-  ],
-  "kline_coverage": 0.205,
+  "var_attr_warn": [],
+  "kline_coverage": 0.655,
   "shadow": {
     "enabled": true,
-    "corr": 0.9537,
-    "overlap_top": 34,
+    "corr": 0.9843,
+    "overlap_top": 42,
     "top_n": 50,
-    "rows": 3257,
-    "lowvol_corr_value": 0.171,
-    "lowvol_corr_value_orth": -0.575
+    "rows": 2480,
+    "lowvol_corr_value": 0.355,
+    "lowvol_corr_value_orth": -0.08
   },
   "data_quality": {
     "verdict": "ok",
     "warns": [],
     "metrics": {
-      "date": "20261215",
+      "date": "20261217",
       "rows": 5568,
-      "price_missing": 0.062,
-      "price_missing_n": 345,
-      "stopped": 0.062,
-      "stopped_n": 345,
-      "pe_le0": 0.2579,
-      "pe_le0_n": 1436,
+      "price_missing": 0.0695,
+      "price_missing_n": 387,
+      "stopped": 0.0695,
+      "stopped_n": 387,
+      "pe_le0": 0.2475,
+      "pe_le0_n": 1378,
       "pct_outlier": 0,
       "px_chk_fail": 0,
       "ind_n": 129,
       "miss": {
-        "price": 0.062,
+        "price": 0.0695,
         "prev_close": 0.0004,
-        "amount": 0.062,
+        "amount": 0.0695,
         "turnover": 0.0,
-        "pe": 0.0609,
-        "pb": 0.0609,
-        "roe": 0.0607,
-        "debt": 0.0607,
-        "np_yoy": 0.0607,
-        "mktcap": 0.0609,
-        "floatcap": 0.0612
+        "pe": 0.0682,
+        "pb": 0.0682,
+        "roe": 0.0681,
+        "debt": 0.0681,
+        "np_yoy": 0.0681,
+        "mktcap": 0.0682,
+        "floatcap": 0.0684
       },
       "med": {
-        "pe": 21.76,
-        "pb": 2.25,
-        "roe": 3.00325,
-        "mktcap": 5508077565.0,
-        "floatcap": 4739919038.0,
-        "amount": 25321200.0
+        "pe": 21.755000000000003,
+        "pb": 2.27,
+        "roe": 3.19,
+        "mktcap": 5623513366.5,
+        "floatcap": 4857318987.0,
+        "amount": 27769642.0
       }
     }
   },
   "paper": {
     "ok": false,
-    "recorded_days": 3,
+    "recorded_days": 4,
     "settled_days": 0,
     "records": 0,
     "horizon": 20,
-    "pending": 3,
+    "pending": 4,
     "next_settle": ""
   },
   "provenance": {
@@ -129,12 +127,12 @@
       "platform": "Linux-6.18.18.c1274-trim-x86_64-with-glibc2.41",
       "scipy": "1.18.1",
       "requests": "2.34.2",
-      "code_sha": "b95b6e3-dirty"
+      "code_sha": "1cb25cc-dirty"
     },
     "cfg_hash": "e3e84213b700",
-    "input_hash": "cebc05f6461937ce0278f290154e599a2ba9535d8f8d696dbb9eca9ba24f0ee4",
-    "input_rows": 3257,
-    "output_hash": "947331e838eda96599be1c1fd3c36c71062a9ea4f9f6137cff8fc360a61ab66c",
+    "input_hash": "dad0f564fd46b164110c565cd3ee0811d76c2b45aa0a7ec15ddf964163a2106e",
+    "input_rows": 2480,
+    "output_hash": "5a320b91dcecc62c2af762ee368ee86eb77875250640ce0d12ad40197933d089",
     "output_n": 50
   },
   "report_period": "2026Q3",
