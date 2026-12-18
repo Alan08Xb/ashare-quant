@@ -401,12 +401,12 @@ class Config:
 
         # ---- 交易成本模型（P2-9，2026-12）----
         # 旧的固定 bt_cost_per_side=15bp/边 与真实费用差 3 倍（见 cost.py 头注释）。
-        # tiered = 真实费用(佣金万2.5含最低5元 + 过户0.001% + 经手0.00341% + 印花税0.05%卖出)
+        # tiered = 真实费用(佣金万1含最低5元 + 过户0.001% + 经手0.00341% + 印花税0.05%卖出)
         #          + 平方根冲击 k·σ·sqrt(交易额/20日均额)，逐票分档后按权重加权。
         # fixed  = 完全沿用旧口径（对照组/回退用）。
         self.bt_cost_mode: str = _env("BT_COST_MODE", "tiered")
         self.bt_aum: float = _env("BT_AUM", 1e5)                # 组合资金量(元)，默认 10 万
-        self.bt_commission_bp: float = _env("BT_COMMISSION_BP", 2.5)   # 佣金 万2.5/边
+        self.bt_commission_bp: float = _env("BT_COMMISSION_BP", 1.0)   # 佣金 万1/边（2026-12 用户券商费率）
         self.bt_min_commission: float = _env("BT_MIN_COMMISSION", 5.0)  # 最低佣金 5 元/笔
         self.bt_transfer_bp: float = _env("BT_TRANSFER_BP", 0.1)        # 过户费 0.001%/边
         self.bt_handling_bp: float = _env("BT_HANDLING_BP", 0.34)       # 经手费 0.00341%/边

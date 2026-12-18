@@ -1,8 +1,8 @@
 """交易成本模型（P2-9，2026-12）：真实费用分档 + 平方根冲击 + 容量估算。
 
 为什么废弃固定的 bt_cost_per_side=15bp/边：
-  A股真实费用（交易所/券商公示口径，2026-12 核对）——
-    佣金     万2.5/边（可议，**最低 5 元/笔**）
+  A股真实费用（交易所/券商公示口径，2026-12 核对；佣金按用户券商 万1）——
+    佣金     万1/边（**最低 5 元/笔**：单笔 <5 万时按 5 元计；50 只持仓需 ≥250 万才摆脱）
     过户费   成交额 0.001%/边（沪深双向）
     经手费   成交额 0.00341%/边
     印花税   成交额 0.05%，**仅卖出**（2023-08-28 减半后维持）
@@ -32,7 +32,7 @@ DEFAULT_SIGMA_DAILY = 0.022
 
 def _fee_bp(notional: float, cfg: Config) -> float:
     """单边纯费用（bp）：佣金(含最低 5 元) + 过户费 + 经手费。"""
-    comm_rate = float(getattr(cfg, "bt_commission_bp", 2.5)) / 1e4
+    comm_rate = float(getattr(cfg, "bt_commission_bp", 1.0)) / 1e4
     min_comm = float(getattr(cfg, "bt_min_commission", 5.0))
     if notional <= 0:
         return float("nan")
@@ -119,7 +119,7 @@ def portfolio_cost(top: pd.DataFrame, cfg: Config, aum: float | None = None,
     notes = []
     # 最低佣金占比：小资金被 5 元/笔吃掉多少（这才是小资金的真实摩擦）
     min_comm = float(getattr(cfg, "bt_min_commission", 5.0))
-    comm_rate = float(getattr(cfg, "bt_commission_bp", 2.5)) / 1e4
+    comm_rate = float(getattr(cfg, "bt_commission_bp", 1.0)) / 1e4
     tiny = notional[(notional > 0) & (notional * comm_rate < min_comm)]
     if len(tiny):
         floor_px = min_comm / comm_rate           # 单笔金额低于此值 → 佣金按最低 5 元
@@ -168,6 +168,20 @@ def aum_ladder(top: pd.DataFrame, cfg: Config, sigma: dict | None = None,
             row["excess_net"] = float(excess_mean) - c["rt_frac"] * mult
         out.append(row)
     return out
+
+
+def fee_desc(cfg: Config | None = None) -> str:
+    """费用口径文案（报告/网页用）：跟 config 走，别在报告里硬编码费率。
+
+    改 BT_COMMISSION_BP / BT_MIN_COMMISSION 后文案自动同步（每次改费率都要改
+    config 默认值 + 报告文案，两处漂移过一次：佣金已改万1、文案还写万2.5）。
+    """
+    cfg = cfg or Config()
+    comm = float(getattr(cfg, "bt_commission_bp", 1.0))
+    comm_s = f"{comm:g}"
+    floor = float(getattr(cfg, "bt_min_commission", 5.0))
+    floor_s = f"含最低{floor:g}元" if floor > 0 else "免最低"
+    return f"佣金万{comm_s}{floor_s}+过户+经手+印花税"
 
 
 def cost_bp_for_horizon(top: pd.DataFrame, cfg: Config, sigma: dict | None = None) -> float:

@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Config, health_label, weights_label
+from .cost import fee_desc as _fee_desc
 
 FMT = {
     "rank": "int",
@@ -305,7 +306,7 @@ def _cost_html(meta: dict, backtest: dict) -> str:
                     f"<td>{_pct(ex)}</td></tr>")
     notes = "".join(f"<li>{_html.escape(n)}</li>" for n in (c.get("notes") or []))
     return f"""<p class="hint" style="margin-top:10px"><b>成本-资金量阶梯</b>
-  （主周期 {bt.get('main_horizon')} 日一次往返；费用=佣金万2.5含最低5元+过户+经手+印花税，冲击=k·σ·√参与度）</p>
+  （主周期 {bt.get('main_horizon')} 日一次往返；费用={_fee_desc()}，冲击=k·σ·√参与度）</p>
   <table class="bt">
     <tr><th>资金量</th><th>往返成本</th><th>费用</th><th>冲击</th><th>扣成本后日均超额</th></tr>
     {''.join(rows)}

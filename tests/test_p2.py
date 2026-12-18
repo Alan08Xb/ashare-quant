@@ -39,8 +39,11 @@ def test_fee_side_includes_min_commission():
     fee = cost._fee_bp(2000.0, cfg)
     # 25bp 佣金 + 0.1 过户 + 0.34 经手
     assert fee == pytest.approx(25.0 + 0.1 + 0.34, abs=1e-6)
-    # 大单不被最低佣金约束：1 亿 × 万2.5 = 2.5bp
-    assert cost._fee_bp(1e8, cfg) == pytest.approx(2.5 + 0.1 + 0.34, abs=1e-6)
+    # 大单不被最低佣金约束：1 亿 × 万1（默认佣金 1bp/边）= 1bp
+    assert cost._fee_bp(1e8, cfg) == pytest.approx(1.0 + 0.1 + 0.34, abs=1e-6)
+    # 万1 + 最低 5 元 → 单笔 5 万才脱离门槛（50 只需 ≥250 万）
+    assert cost._fee_bp(49999.0, cfg) == pytest.approx(5.0 / 49999.0 * 1e4 + 0.1 + 0.34, abs=1e-6)
+    assert cost._fee_bp(50001.0, cfg) == pytest.approx(1.0 + 0.1 + 0.34, abs=1e-6)
 
 
 def test_round_trip_adds_stamp_duty_only_on_sell():
@@ -55,8 +58,8 @@ def test_round_trip_adds_stamp_duty_only_on_sell():
 def test_cost_is_u_shaped_in_aum():
     """成本对资金量是 U 形：小资金被最低佣金吃、大资金被冲击吃，中间最低。
 
-    10 万 / 50 只 = 每只 2000 元，低于最低佣金门槛 2 万/只 → 佣金 25bp/边，
-    往返 ≈ 56bp；这比 1000 万（每只 20 万、佣金万2.5）还贵——**不是 bug，是真实成本结构**。
+    10 万 / 50 只 = 每只 2000 元，低于最低佣金门槛 5 万/只 → 佣金 25bp/边，
+    往返 ≈ 56bp；这比 1000 万（每只 20 万、佣金万1）还贵——**不是 bug，是真实成本结构**。
     """
     top = _top(amt20=1e9)
     tiny = cost.portfolio_cost(top, _cfg(aum=1e5))
@@ -74,6 +77,15 @@ def test_min_commission_note_mentions_threshold():
     assert c["notes"] and "最低" in c["notes"][0]
 
 
+def test_default_commission_is_wan1_and_label_follows_config():
+    """默认佣金 万1（1bp/边），报告文案跟 config 走（曾漂移：改了费率文案没改）。"""
+    cfg = _cfg()
+    assert cfg.bt_commission_bp == pytest.approx(1.0)
+    assert cost.fee_desc(cfg) == "佣金万1含最低5元+过户+经手+印花税"
+    cfg.bt_min_commission = 0.0
+    assert "免最低" in cost.fee_desc(cfg)
+
+
 def test_capacity_uses_adv_and_weight():
     top = _top(n=2, amt20=1e8)
     c = cost.portfolio_cost(top, _cfg(), aum=1e6)
@@ -87,7 +99,7 @@ def test_missing_amt20_falls_back_to_fee_only():
     top["amt20"] = np.nan
     c = cost.portfolio_cost(top, _cfg(min_comm=0.0), aum=1e6)
     assert c["impact_rt_bp"] == pytest.approx(0.0, abs=1e-9)
-    assert c["rt_bp"] == pytest.approx(2 * (2.5 + 0.1 + 0.34) + 5.0, abs=1e-6)
+    assert c["rt_bp"] == pytest.approx(2 * (1.0 + 0.1 + 0.34) + 5.0, abs=1e-6)
 
 
 def test_fixed_mode_matches_old_assumption():
