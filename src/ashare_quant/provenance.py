@@ -102,10 +102,17 @@ def canonical_hash(df: pd.DataFrame, cols: list[str] | None = None,
                    keys: tuple[str, ...] = ("code",)) -> str:
     """规范化数据帧 → sha256。
 
-    规范化三件事，保证"同内容同 hash"，不受行序 / 浮点尾数 / 换行影响：
+    规范化四件事，保证"同内容同 hash"，不受行序 / 浮点尾数 / 换行 / dtype 影响：
       1) 只取指定列（缺失列自动跳过）；
       2) 按 keys 稳定排序；
-      3) 浮点统一保留 6 位（%.6f），NaN 视作空串。
+      3) 数值列先统一成 float 并 round(6)（half-to-even），再 %.6f 写出：
+         - 旧实现只靠 to_csv(float_format="%.6f")，而 pandas 只对 **float dtype** 生效。
+           内存里某列若是 object（如 debt 混入缺失值被 to_numeric 成 object），归档时的
+           hash 是全精度文本、CSV 回读后变成 float64 走 %.6f → 两者永远不一致
+           （2026-12-19 实测：12-14~12-18 每天 verify_repro 的 input_hash 假告警，根因 debt 列）；
+         - round(6) 先把值落位，避免 "%.6f" 在恰好 6 位中点时 glibc(round-even) 与
+           Windows UCRT(round-half-away) 的跨平台差异；
+      4) NaN 视作空串。
     """
     if df is None or len(df) == 0:
         return ""
@@ -116,10 +123,25 @@ def canonical_hash(df: pd.DataFrame, cols: list[str] | None = None,
     for k in keys:
         if k in d.columns:
             d[k] = d[k].astype(str).str.zfill(6)
-    # 不做类型强转：float_format 只作用于浮点列，code/name 等保持原样
+    for c in d.columns:
+        if c in keys:
+            continue
+        s = d[c]
+        if pd.api.types.is_bool_dtype(s):
+            continue
+        try:
+            num = pd.to_numeric(s, errors="coerce")
+        except Exception:
+            continue
+        # 只有"所有非空值都能转数字"的列才按数值归一；name/industry 等文本列原样保留
+        if num.notna().any() and bool((s.notna() == num.notna()).all()):
+            d[c] = num.astype("float64").round(6)
     sort_keys = [k for k in keys if k in d.columns] or use
     d = d.sort_values(sort_keys, kind="mergesort")
-    csv = d.to_csv(index=False, float_format="%.6f", na_rep="")
+    # lineterminator 显式 "\n"：pandas 默认是 os.linesep（Windows "\r\n" / Linux "\n"），
+    # 会让同一份数据在 Windows 与 NAS 上算出不同 hash（2026-12-19 实测 verify_repro 在
+    # 本机永远失败、在 NAS 上 output_hash 一致）
+    csv = d.to_csv(index=False, float_format="%.6f", na_rep="", lineterminator="\n")
     return hashlib.sha256(csv.encode("utf-8")).hexdigest()
 
 

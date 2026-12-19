@@ -37,7 +37,7 @@
 
 **数据源兜底（2026-12 v7）**：东财对家用出口 IP 会**阵发限封**（实测全镜像 0.1s 连接重置，12-15 K 线覆盖掉到 20%、12-17/18 只有 65%，而 K 线缺失的票既躲过流动性硬约束、低波又只能记中性）。现在 K 线走**三源链**：东财（主，逐镜像各 1 次、单只 8s 上限）→ **baostock**（换手/成交额精确，~0.23s/只，整体预算 300s）→ **腾讯前复权日线**（快，只补 close → 波动率/动量/absr20）；源构成写进 `meta.kline` 并在报告红条披露。缺 K 线（`turnover20` 为空）的票**不再进打分池**（覆盖 ≥50% 时生效，全源熔断日不剔避免空池）；深检覆盖 <80% 用 baostock 逐只补缺，仍 <50% 则当日标 degraded、不入 paper 台账。`quality_hist.csv` 每天记 `kline_cov`，`paper/ledger.csv` 每批记 `kline_cov`。
 
-**工程可信度（2026-12 P3）**：`requirements.lock` 逐项锁定依赖（实测 pandas 3.1.1 / numpy 2.5.4），`meta.provenance` 记录 python/库版本/git commit/配置指纹 + 输入的规范化 sha256，`scripts/verify_repro.py --day YYYYMMDD` 可事后验证"同一快照 → 同一榜单"；`quality.py` 每日在**清洗前**原始快照上出数据质量日报（缺失率 / 亏损股占比 / 停牌 / 复权跳变 / 字段中位数突变，异常进日志 + 报告红条）；`paper.py` 把每日榜单写入不可变台账 `data/paper/ledger.csv`，满 20 个交易日后自动结算到 `settle.csv`，长期统计**样本外**胜率与平均超额（t 值按批次算，不按股票算）。
+**工程可信度（2026-12 P3）**：`requirements.lock` 逐项锁定依赖（实测 pandas 3.1.1 / numpy 2.5.4），`meta.provenance` 记录 python/库版本/git commit/配置指纹 + 输入的规范化 sha256，`scripts/verify_repro.py --day YYYYMMDD` 可事后验证"同一快照 → 同一榜单"（hash 已做跨平台/跨 dtype 归一，且对旧归档按旧口径自动兼容判定）；`quality.py` 每日在**清洗前**原始快照上出数据质量日报（缺失率 / 亏损股占比 / 停牌 / 复权跳变 / 字段中位数突变，异常进日志 + 报告红条）；`paper.py` 把每日榜单写入不可变台账 `data/paper/ledger.csv`，满 20 个交易日后自动结算到 `settle.csv`，长期统计**样本外**胜率与平均超额（t 值按批次算，不按股票算）。
 
 **透明规则，不是荐股**：所有徽章与建议都来自写死的可查规则，可随时在代码里核对。
 

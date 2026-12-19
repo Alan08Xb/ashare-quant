@@ -137,6 +137,45 @@ def test_cfg_fingerprint_tracks_weights():
     assert provenance.cfg_fingerprint(c1) == provenance.cfg_fingerprint(Config())
 
 
+def test_canonical_hash_stable_across_dtype_and_linesep(monkeypatch):
+    """数值列 object(带 None) vs float64 → 同 hash；换行符跟随 os.linesep 也不应影响。
+
+    2026-12-19 修：旧实现只靠 to_csv(float_format="%.6f")（对 object 列不生效）+ pandas
+    默认 lineterminator=os.linesep（Windows CRLF）→ 同一份快照在 NAS 生成、在本机校验
+    必然 hash 不一致，verify_repro 每天假告警。
+    """
+    a = pd.DataFrame({"code": ["600519", "000001"], "debt": [43.19, None], "score": [1.5, 0.25]})
+    b = a.copy()
+    b["debt"] = pd.to_numeric(b["debt"], errors="coerce")     # float64 with NaN
+    h1 = provenance.canonical_hash(a, ["code", "debt", "score"])
+    assert h1 == provenance.canonical_hash(b, ["code", "debt", "score"])
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    assert provenance.canonical_hash(a, ["code", "debt", "score"]) == h1
+
+
+def test_canonical_hash_keeps_text_columns():
+    a = pd.DataFrame({"code": ["600519"], "name": ["贵州茅台"], "score": [1.5]})
+    b = pd.DataFrame({"code": ["600519"], "name": ["贵州茅台"], "score": [1.6]})
+    cols = ["code", "name", "score"]
+    assert provenance.canonical_hash(a, cols) != provenance.canonical_hash(b, cols)
+
+
+def test_verify_repro_legacy_hash_detects_object_col():
+    """旧归档兼容：某数值列当年是 object（未走 %.6f）→ _legacy_hash 能复刻、_legacy_hit 能认出。"""
+    import importlib.util
+    p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "scripts", "verify_repro.py")
+    spec = importlib.util.spec_from_file_location("verify_repro", p)
+    assert spec is not None and spec.loader is not None
+    vr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vr)
+    cols = ["code", "debt", "score"]
+    df = pd.DataFrame({"code": ["600519", "000001"], "debt": [43.19, None], "score": [1.5, 0.25]})
+    old = vr._legacy_hash(df, cols, "debt")
+    assert old != provenance.canonical_hash(df, cols)          # 旧口径与新口径确实不同
+    assert vr._legacy_hit(df, cols, old) == "debt"
+
+
 def test_env_fingerprint_has_versions():
     env = provenance.env_fingerprint()
     assert env["pandas"] and env["numpy"] and env["python"].startswith("3.")

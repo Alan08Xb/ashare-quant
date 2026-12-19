@@ -32,6 +32,36 @@ from ashare_quant import provenance  # noqa: E402
 from ashare_quant.backtest import recompute_score  # noqa: E402
 from ashare_quant.config import Config  # noqa: E402
 from ashare_quant.core import select_top, target_weights  # noqa: E402
+from ashare_quant.factors import weight_fingerprint  # noqa: E402
+
+
+def _legacy_hash(df, cols, obj_col, keys=("code",)) -> str:
+    """旧口径 hash（兼容 2026-12-19 之前的归档）：当年某数值列在内存里是 object dtype，
+    to_csv(float_format="%.6f") 对它不生效（写出全精度文本），CSV 回读后该列变 float64
+    才走 %.6f，两者永远对不上（实测根因是 debt 列）。这里复刻旧行为做一次对照。"""
+    import hashlib
+    d = df[[c for c in cols if c in df.columns]].copy()
+    for k in keys:
+        if k in d.columns:
+            d[k] = d[k].astype(str).str.zfill(6)
+    if obj_col in d.columns:
+        d[obj_col] = d[obj_col].astype(object)
+    d = d.sort_values([k for k in keys if k in d.columns], kind="mergesort")
+    csv = d.to_csv(index=False, float_format="%.6f", na_rep="", lineterminator="\n")
+    return hashlib.sha256(csv.encode("utf-8")).hexdigest()
+
+
+def _legacy_hit(df, cols, old) -> str | None:
+    """hash 不一致时逐个数值列试旧口径；命中则返回那列名（说明是旧口径差异，不是数据变了）。"""
+    for c in cols:
+        if c == "code" or c not in df.columns:
+            continue
+        try:
+            if _legacy_hash(df, cols, c)[:12] == str(old)[:12]:
+                return c
+        except Exception:
+            continue
+    return None
 
 
 def main() -> int:
@@ -54,7 +84,10 @@ def main() -> int:
 
     bad = 0
     print(f"== {a.day}：snapshot {len(snap)} 行 / top {len(top)} 行 / "
-          f"wfp {meta.get('wfp', '—')} / 当前代码 wfp {provenance.cfg_fingerprint(cfg)}")
+          f"归档 wfp {meta.get('wfp', '—')} / 当前 wfp {weight_fingerprint(cfg)} / "
+          f"cfg {provenance.cfg_fingerprint(cfg)}")
+    if meta.get("wfp") and meta.get("wfp") != weight_fingerprint(cfg):
+        print("   ⚠️ 权重指纹不同：存档榜单由旧权重生成（cfg 指纹也会体现，见下）")
 
     # 1) 重算 score
     # 注意：score 的**绝对水平**不保证可复现——因子标准化是横截面 z 分，存档 snapshot
@@ -102,12 +135,23 @@ def main() -> int:
             "code", "price", "pe", "pb", "roe", "debt", "np_yoy", "mktcap",
             "floatcap", "amount", "amt20", "turnover20", "ret_120", "ret_20", "score"])
         out = provenance.canonical_hash(top, ["code", "score_adj", "rank"])
-        for name, now, old in (("input_hash", inp, prov.get("input_hash")),
-                               ("output_hash", out, prov.get("output_hash"))):
+        for name, now, old, df, cols in (
+                ("input_hash", inp, prov.get("input_hash"), snap,
+                 ["code", "price", "pe", "pb", "roe", "debt", "np_yoy", "mktcap", "floatcap",
+                  "amount", "amt20", "turnover20", "ret_120", "ret_20", "score"]),
+                ("output_hash", out, prov.get("output_hash"), top,
+                 ["code", "score_adj", "rank"])):
             if not old:
                 continue
             ok = (str(old)[:12] == str(now)[:12])
-            print(f"   {name}：{now[:12]} vs 归档 {str(old)[:12]} → {'一致' if ok else '不一致'}")
+            note = ""
+            if not ok:
+                # 旧归档（2026-12-19 前）的 hash 由旧口径算出（某数值列 object → 未走 %.6f）
+                hit = _legacy_hit(df, cols, old)
+                if hit:
+                    ok = True
+                    note = f"（旧口径一致：生成时 {hit} 列为 object，%.6f 未生效，非数据差异）"
+            print(f"   {name}：{now[:12]} vs 归档 {str(old)[:12]} → {'一致' if ok else '不一致'}{note}")
             bad += 0 if ok else 1
 
     print("结论：" + ("✅ 可复现" if bad == 0 else f"⚠️ {bad} 处不一致（见上）"))
