@@ -116,6 +116,30 @@ def test_pool_chain_tencent_close_only(monkeypatch):
     assert info["by_source"]["tencent"] == 1
 
 
+def test_pool_early_abort_on_total_block(monkeypatch):
+    """东财整片限封（每只 8s 才判死）：前 20 只全失败就退出主循环，不再把 2955 只白跑满 360s。"""
+    calls = {"n": 0}
+
+    def dead(code, *a, **k):
+        calls["n"] += 1
+        import time as _t
+        _t.sleep(0.03)          # 模拟真实失败耗时（8s 缩短版），否则线程池早把 60 只全跑完了
+        raise ConnectionError("Remote end closed connection")
+
+    monkeypatch.setattr(fetch, "fetch_kline", dead)
+    monkeypatch.setattr(fetch, "fetch_bs_kline_stats",
+                        lambda *a, **k: {"close": pd.Series([1.0], index=[_today_bj()]),
+                                         "turnover20": 1.0})
+    monkeypatch.setattr(fetch, "fetch_tencent_kline", lambda *a, **k: pd.DataFrame())
+    codes = [f"{600000 + i:06d}" for i in range(60)]
+    info: dict = {}
+    out = fetch.fetch_pool_kline_stats(codes, "20260101", "20260201", concurrency=5,
+                                       deadline=60, bs_budget=10, info=info)
+    assert calls["n"] < 50                      # 提前退出，没把 60 只全打一遍
+    assert info["by_source"]["eastmoney"] == 0
+    assert info["covered"] == 60                # baostock 把缺口补齐
+
+
 def test_tencent_row_order_maps_close(monkeypatch):
     """腾讯 qfqday 行顺序 date, open, close, high, low, volume（实测对得上 baostock）。"""
     class _R:

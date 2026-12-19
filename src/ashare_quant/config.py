@@ -188,7 +188,9 @@ class Config:
         # 源链：东财（主）→ baostock（turn/amount 精确，~0.23s/只，受预算约束）→ 腾讯（快，仅 close）。
         self.kline_fallback: bool = _env("KLINE_FALLBACK", True)
         self.kline_call_deadline: float = _env("KLINE_CALL_DEADLINE", 8.0)  # 单只东财请求上限(秒)
-        self.kline_bs_budget: float = _env("KLINE_BS_BUDGET", 300.0)        # baostock 补 K 线预算(秒)
+        # 预算 900s：baostock ~0.23s/只 → 全市场 2955 只要 ~680s，900s 保证东财全挂日
+        # 也能单靠 baostock 补齐（实测 28 只 43s 含东财探测；全挂日 pull 约 12~15 分钟）
+        self.kline_bs_budget: float = _env("KLINE_BS_BUDGET", 900.0)        # baostock 补 K 线预算(秒)
         # 缺 K 线（turnover20 为 NaN）的票不进打分池：旧行为是低波记 0 中性 + 硬约束豁免，
         # 等于 43% 的池子没做可交易性过滤。仅当整体覆盖 ≥ kline_required_min_cov 时启用，
         # 避免全源都挂的日子把池子清空（那种日子走 degraded）。

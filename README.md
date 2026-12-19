@@ -83,7 +83,7 @@ git push -u origin main
 | 飞书群推送 | 群里加自定义机器人，Secrets 加 `FEISHU_WEBHOOK`，可选 `PAGE_URL`（消息里附报告链接）|
 | 成本口径 | `BT_COST_MODE=tiered`（默认，真实分档）/ `fixed`（旧固定 15bp·单边）；`BT_AUM` 组合资金量，默认 10 万；`BT_COMMISSION_BP` 佣金，默认 1.0（万1；单笔<5万仍按 5 元最低佣金计，50 只需 ≥250 万才摆脱）；`BT_MIN_COMMISSION` 最低佣金，默认 5 元（免五券商设 0）|
 | 数据质量 | `QUALITY_ENABLED=1`（默认开）；`QUALITY_ROW_TOL` 行数波动容忍、`QUALITY_MISS_JUMP_PP` 缺失率跃升阈值 |
-| K 线源兜底 | `KLINE_FALLBACK=1`（默认，东财→baostock→腾讯）；`KLINE_CALL_DEADLINE=8` 单只东财上限(秒)；`KLINE_BS_BUDGET=300` baostock 补抓预算(秒)；`KLINE_REQUIRED=1` 缺 K 线不进打分池、`KLINE_REQUIRED_MIN_COV=0.5` 覆盖低于此值不剔；`DEEP_MIN_RATIO=0.8` 深检不足此比例用 baostock 补缺、`DEEP_MIN_COV=0.5` 仍低于此比例标 degraded 不入台账 |
+| K 线源兜底 | `KLINE_FALLBACK=1`（默认，东财→baostock→腾讯）；`KLINE_CALL_DEADLINE=8` 单只东财上限(秒)；`KLINE_BS_BUDGET=900` baostock 补抓预算(秒；≈全市场 2955 只的耗时)；`KLINE_REQUIRED=1` 缺 K 线不进打分池、`KLINE_REQUIRED_MIN_COV=0.5` 覆盖低于此值不剔；`DEEP_MIN_RATIO=0.8` 深检不足此比例用 baostock 补缺、`DEEP_MIN_COV=0.5` 仍低于此比例标 degraded 不入台账 |
 | paper 台账 | `PAPER_ENABLED=1`（默认开）；`PAPER_HORIZON` 结算持有期，默认 20 个交易日 |
 
 选股参数（Top N、因子权重、清洗门槛、雷区阈值等）都支持环境变量覆盖，

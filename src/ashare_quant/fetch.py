@@ -561,6 +561,10 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
     try:
         fut = {ex.submit(fetch_kline, c, beg, end, None, call_deadline, 1): c for c in codes}
         remaining = (deadline - (time.time() - t0)) if deadline is not None else None
+        n_fail = 0
+        # 东财整片限封时每只票要耗满 call_deadline（8s）才判死：前 20 只全失败即可判
+        # "源头被限封"，提前退出主循环（不然 2955 只白耗 360s 才熔断，挤占备用源预算）。
+        abort_after = max(20, int(concurrency) * 2)
         for f in cf.as_completed(fut, timeout=remaining):
             c = fut[f]
             try:
@@ -568,6 +572,12 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
             except Exception:
                 rec = None
             _add(c, rec, "eastmoney")
+            if not rec:
+                n_fail += 1
+            if not out and n_fail >= abort_after:
+                print(f"[kline] 东财前 {n_fail} 只全失败 → 判为限封，提前结束主循环，"
+                      f"转备用源…", flush=True)
+                break
             if deadline is not None and (time.time() - t0) > deadline:
                 print(f"[kline] 已达 {deadline:.0f}s 整体熔断，覆盖 {len(out)}/{len(codes)} 只，"
                       f"其余走备用源/缺失中性…", flush=True)
