@@ -183,6 +183,21 @@ class Config:
         # 200 自然日只有 ~135 根，余量仅 14 根——一只票停牌几天 ret_120 就算不出来，
         # 动量因子被静默归 0（中性）。260 自然日≈175 根，留足余量。
         self.kline_lookback_days: int = _env("KLINE_LOOKBACK_DAYS", 260)
+        # ---- K 线多源兜底（2026-12-19）：东财对家用出口 IP 阵发限封（全镜像 0.1s RST），
+        # 12-15 覆盖掉到 20%、12-17/18 只有 65% → 流动性硬约束/低波/动量静默失效。
+        # 源链：东财（主）→ baostock（turn/amount 精确，~0.23s/只，受预算约束）→ 腾讯（快，仅 close）。
+        self.kline_fallback: bool = _env("KLINE_FALLBACK", True)
+        self.kline_call_deadline: float = _env("KLINE_CALL_DEADLINE", 8.0)  # 单只东财请求上限(秒)
+        self.kline_bs_budget: float = _env("KLINE_BS_BUDGET", 300.0)        # baostock 补 K 线预算(秒)
+        # 缺 K 线（turnover20 为 NaN）的票不进打分池：旧行为是低波记 0 中性 + 硬约束豁免，
+        # 等于 43% 的池子没做可交易性过滤。仅当整体覆盖 ≥ kline_required_min_cov 时启用，
+        # 避免全源都挂的日子把池子清空（那种日子走 degraded）。
+        self.kline_required: bool = _env("KLINE_REQUIRED", True)
+        self.kline_required_min_cov: float = _env("KLINE_REQUIRED_MIN_COV", 0.5)
+        # 深检覆盖门禁：深检只完成 < deep_min_ratio×deep_top → baostock 补缺；仍 < deep_min_cov
+        # → 当日标 degraded（不出台账，避免带病榜单进样本外样本）。
+        self.deep_min_ratio: float = _env("DEEP_MIN_RATIO", 0.8)
+        self.deep_min_cov: float = _env("DEEP_MIN_COV", 0.5)
 
         # ---- 静态基本面库（东财通日全市场落盘 / 东财挂日回填慢变因子）----
         # 行业/ROE/毛利率/净利/上市日 是季度级慢变数据，不必每日重抓。东财通时

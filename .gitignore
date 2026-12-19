@@ -27,3 +27,8 @@ _backup*/
 # 敏感部署文档（含 PAT 占位符，不提交）
 deploy/
 data/static/fin_hist.csv
+# NAS 部署文件（含 webhook/token；NAS 本地 git pull 时会保留，不参与版本管理）
+.env
+*.env
+nas_cron.sh
+scripts/*.bak.*

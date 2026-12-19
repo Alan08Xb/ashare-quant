@@ -153,9 +153,14 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     end = dt.date.today().strftime("%Y%m%d")
     # 一次抓 K 线同时拿收盘价(波动率/动量)与 20 日换手均值(流动性因子)——旧实现两次抓取
     # 让全市场请求数翻倍、两套 deadline 各自熔断，还会出现"波动率全覆盖但换手只一半"。
+    kinfo: dict = {}
     stats = fetch_pool_kline_stats(uni["code"].astype(str).tolist(), beg, end,
                                    cfg.vol_concurrency, cfg.vol_kline_deadline,
-                                   window=cfg.liquidity_window)
+                                   window=cfg.liquidity_window,
+                                   call_deadline=getattr(cfg, "kline_call_deadline", 8.0),
+                                   bs_budget=getattr(cfg, "kline_bs_budget", 300.0),
+                                   use_fallback=getattr(cfg, "kline_fallback", True),
+                                   info=kinfo)
     closes = {c: v["close"] for c, v in stats.items()}
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
@@ -175,6 +180,11 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         lambda c: stats.get(c, {}).get("amt20"))
     cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
+    try:
+        from . import quality as _q
+        _q.record_kline(cfg, day, cov_turn / max(1, len(uni)))
+    except Exception:
+        pass
 
     # 5) 打分（全市场一阶段因子表，归档回测口径）
     # 资金面/筹码面慢变列先回填（报告期/股东户数/两融 20 日变化），再做清洗打分，
@@ -205,15 +215,27 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
 
     # 6) 东财深检 Top（本地 IP，可连东财；失败自动重试补深检；fast 模式收紧重试等待）
     print(f"[pull] 深检 Top {cfg.deep_top}…")
-    deep = core.deep_with_retry(cand.head(cfg.deep_top), cfg,
+    cand_top = cand.head(cfg.deep_top)
+    deep = core.deep_with_retry(cand_top, cfg,
                                 retry_interval=(60 if fast else None),
                                 retry_times=(1 if fast else None))
-    if deep.empty:
-        # 东财深检失败 → baostock 兜底，保证当日数据仓库的 deep 尽量非空（分析侧 100% 从库拉取）
-        print(f"      [pull] 东财深检为空，改用 baostock 补深检（{cfg.deep_top} 只）…")
+    # 深检覆盖门禁（2026-12-19）：旧实现只在 deep 全空时回退 baostock——12-15 东财深检
+    # 只完成 9/100，91 个候选无加成、无硬雷区筛查（risk_pen=0）却照常出榜入账，零告警。
+    # 现在：< deep_min_ratio×deep_top → baostock 逐只补缺；仍 < deep_min_cov → 标 degraded 不入账。
+    have_codes = set(deep["code"].astype(str)) if not deep.empty else set()
+    need_df = cand_top[~cand_top["code"].astype(str).isin(have_codes)]
+    if len(need_df) and (deep.empty or len(deep) < cfg.deep_min_ratio * cfg.deep_top):
+        print(f"      [pull] 深检只完成 {len(have_codes)}/{cfg.deep_top}，"
+              f"用 baostock 补缺 {len(need_df)} 只…")
         from .deep_bs import deep_check_from_baostock
-        deep = deep_check_from_baostock(cand.head(cfg.deep_top), cfg)
+        extra = deep_check_from_baostock(need_df, cfg)
+        if not extra.empty:
+            deep = pd.concat([deep, extra], ignore_index=True) if not deep.empty else extra
+    deep_deg = len(deep) < cfg.deep_min_cov * cfg.deep_top
     print(f"      深检完成（{len(deep)} 只）")
+    if deep_deg:
+        print(f"      !! 深检覆盖 {len(deep)}/{cfg.deep_top} < {cfg.deep_min_cov:.0%}："
+              f"当日标 degraded，榜单不入 paper 台账", file=sys.stderr)
     top, deep_disp = core.apply_deep_adj(cand, deep, cfg)
 
     # 7) 归档（NAS 本地 history 持久）：全市场一阶段因子表 + 深检信号 + 全市场收盘价面板
@@ -236,10 +258,15 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     try:
         prov = provenance.provenance_block(cfg, first_pass, top)
         n_set = paper.settle(cfg, day)
-        n_new = paper.record_day(cfg, day, top, wfp=wfp,
-                                 code_sha=(prov.get("env") or {}).get("code_sha", ""),
-                                 input_hash=prov.get("input_hash", ""),
-                                 output_hash=prov.get("output_hash", ""))
+        if deep_deg:
+            n_new = 0
+            print("      台账：深检覆盖不足，本日不入账（只结算历史批次）", file=sys.stderr)
+        else:
+            n_new = paper.record_day(cfg, day, top, wfp=wfp,
+                                     code_sha=(prov.get("env") or {}).get("code_sha", ""),
+                                     input_hash=prov.get("input_hash", ""),
+                                     output_hash=prov.get("output_hash", ""),
+                                     kline_cov=round(cov_turn / max(1, len(uni)), 3))
         paper_stats = paper.write_stats(cfg)
         if n_new:
             print(f"      台账：入账 {n_new} 条（{day}）")
@@ -273,7 +300,8 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         "exclude_industry": ",".join(cfg.exclude_industry_kw),
         "wfp": wfp,
         "pit": (bt or {}).get("pit"),
-        "degraded": False,
+        # 深检覆盖不足也算降级（2026-12-19 起）；K 线源构成单独记在 kline
+        "degraded": bool(deep_deg),
     }
     # 标定纪律（实测方差占比/因子相关/偏离告警）+ 数据完整度（K线覆盖/财报期）
     try:
@@ -281,6 +309,10 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
     except Exception:
         pass
     meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    if kinfo:
+        meta["kline"] = {"by_source": kinfo.get("by_source"),
+                         "covered": kinfo.get("covered"), "total": kinfo.get("total"),
+                         "elapsed_s": kinfo.get("elapsed_s")}
     # 影子权重诊断（P1-7）：低波正交后前 50 名会变多少人（只观察，不改生产权重）
     try:
         from .factors import shadow_block

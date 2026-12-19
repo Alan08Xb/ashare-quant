@@ -35,6 +35,8 @@
 
 **组合层（2026-12 P2）**：回测多了两样东西——真实**成本分档**（佣金万1含最低 5 元/笔 + 过户 0.001% + 经手 0.00341% + 印花税 0.05% 仅卖出，再加 k·σ·√参与度 的冲击成本，按 `BT_AUM` 资金量逐票算）与**组合净值/回撤曲线**（20 日重叠持仓日频净值，与指数同图）。成本对资金量是 **U 形**：小资金被最低佣金吃（10 万 / 50 只 = 每只 2000 元 → 佣金 25bp/边、往返 58bp），大资金被冲击吃，1000 万左右最省；报告直接给资金量阶梯和容量上限（单票 ≤10%ADV）。旧的固定 15bp/边 对小资金高估 3 倍、对 5000 万以上低估。
 
+**数据源兜底（2026-12 v7）**：东财对家用出口 IP 会**阵发限封**（实测全镜像 0.1s 连接重置，12-15 K 线覆盖掉到 20%、12-17/18 只有 65%，而 K 线缺失的票既躲过流动性硬约束、低波又只能记中性）。现在 K 线走**三源链**：东财（主，逐镜像各 1 次、单只 8s 上限）→ **baostock**（换手/成交额精确，~0.23s/只，整体预算 300s）→ **腾讯前复权日线**（快，只补 close → 波动率/动量/absr20）；源构成写进 `meta.kline` 并在报告红条披露。缺 K 线（`turnover20` 为空）的票**不再进打分池**（覆盖 ≥50% 时生效，全源熔断日不剔避免空池）；深检覆盖 <80% 用 baostock 逐只补缺，仍 <50% 则当日标 degraded、不入 paper 台账。`quality_hist.csv` 每天记 `kline_cov`，`paper/ledger.csv` 每批记 `kline_cov`。
+
 **工程可信度（2026-12 P3）**：`requirements.lock` 逐项锁定依赖（实测 pandas 3.1.1 / numpy 2.5.4），`meta.provenance` 记录 python/库版本/git commit/配置指纹 + 输入的规范化 sha256，`scripts/verify_repro.py --day YYYYMMDD` 可事后验证"同一快照 → 同一榜单"；`quality.py` 每日在**清洗前**原始快照上出数据质量日报（缺失率 / 亏损股占比 / 停牌 / 复权跳变 / 字段中位数突变，异常进日志 + 报告红条）；`paper.py` 把每日榜单写入不可变台账 `data/paper/ledger.csv`，满 20 个交易日后自动结算到 `settle.csv`，长期统计**样本外**胜率与平均超额（t 值按批次算，不按股票算）。
 
 **透明规则，不是荐股**：所有徽章与建议都来自写死的可查规则，可随时在代码里核对。
@@ -81,6 +83,7 @@ git push -u origin main
 | 飞书群推送 | 群里加自定义机器人，Secrets 加 `FEISHU_WEBHOOK`，可选 `PAGE_URL`（消息里附报告链接）|
 | 成本口径 | `BT_COST_MODE=tiered`（默认，真实分档）/ `fixed`（旧固定 15bp·单边）；`BT_AUM` 组合资金量，默认 10 万；`BT_COMMISSION_BP` 佣金，默认 1.0（万1；单笔<5万仍按 5 元最低佣金计，50 只需 ≥250 万才摆脱）；`BT_MIN_COMMISSION` 最低佣金，默认 5 元（免五券商设 0）|
 | 数据质量 | `QUALITY_ENABLED=1`（默认开）；`QUALITY_ROW_TOL` 行数波动容忍、`QUALITY_MISS_JUMP_PP` 缺失率跃升阈值 |
+| K 线源兜底 | `KLINE_FALLBACK=1`（默认，东财→baostock→腾讯）；`KLINE_CALL_DEADLINE=8` 单只东财上限(秒)；`KLINE_BS_BUDGET=300` baostock 补抓预算(秒)；`KLINE_REQUIRED=1` 缺 K 线不进打分池、`KLINE_REQUIRED_MIN_COV=0.5` 覆盖低于此值不剔；`DEEP_MIN_RATIO=0.8` 深检不足此比例用 baostock 补缺、`DEEP_MIN_COV=0.5` 仍低于此比例标 degraded 不入台账 |
 | paper 台账 | `PAPER_ENABLED=1`（默认开）；`PAPER_HORIZON` 结算持有期，默认 20 个交易日 |
 
 选股参数（Top N、因子权重、清洗门槛、雷区阈值等）都支持环境变量覆盖，

@@ -148,9 +148,14 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     # 一次抓取同时拿收盘价（波动率/12-1 动量）与 20 日换手均值（流动性因子）——
     # 旧实现两次抓 K 线请求数翻倍、两套 deadline 各自熔断，还易出现"波动率全覆盖
     # 但换手只一半"。K 线部分覆盖时缺失因子自动归 0（中性），可正常出榜。
+    kinfo: dict = {}
     stats = fetch_pool_kline_stats(uni["code"].astype(str).tolist(), beg, end,
                                    cfg.vol_concurrency, cfg.vol_kline_deadline,
-                                   window=cfg.liquidity_window)
+                                   window=cfg.liquidity_window,
+                                   call_deadline=getattr(cfg, "kline_call_deadline", 8.0),
+                                   bs_budget=getattr(cfg, "kline_bs_budget", 300.0),
+                                   use_fallback=getattr(cfg, "kline_fallback", True),
+                                   info=kinfo)
     closes = {c: v["close"] for c, v in stats.items()}
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
@@ -170,6 +175,11 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         lambda c: stats.get(c, {}).get("amt20"))
     cov_turn = int(pd.to_numeric(uni["turnover20"], errors="coerce").notna().sum())
     print(f"      换手率20日均值覆盖 {cov_turn}/{len(uni)} 只")
+    try:
+        from . import quality as _q
+        _q.record_kline(cfg, day, cov_turn / max(1, len(uni)))
+    except Exception:
+        pass
 
     # 资金面/筹码面慢变列（只读静态库，零网络）：报告期/股东户数/两融变化。
     try:
@@ -323,12 +333,23 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         return top
 
     print(f"[4/6] 深度校验 Top {cfg.deep_top}（基本面/技术面/雷区/大基金）...")
-    deep = deep_with_retry(cand.head(cfg.deep_top), cfg)
-    if deep.empty:
-        # 东财深检失败（机房 IP 屏蔽）→ 用 baostock 补简化深检（技术面/筹码/形态，基本面受限）
-        print(f"      东财深检为空，改用 baostock 补深检（{cfg.deep_top} 只）…")
-        deep = deep_check_from_baostock(cand.head(cfg.deep_top), cfg)
+    cand_top = cand.head(cfg.deep_top)
+    deep = deep_with_retry(cand_top, cfg)
+    # 深检覆盖门禁（2026-12-19，与 pull 主链路同口径）：< deep_min_ratio×deep_top → baostock
+    # 逐只补缺；仍 < deep_min_cov → 标 degraded、不入 paper 台账。旧实现只判 deep.empty，
+    # 12-15 深检只完成 9/100 却照常出榜入账。
+    have_codes = set(deep["code"].astype(str)) if not deep.empty else set()
+    need_df = cand_top[~cand_top["code"].astype(str).isin(have_codes)]
+    if len(need_df) and (deep.empty or len(deep) < cfg.deep_min_ratio * cfg.deep_top):
+        print(f"      深检只完成 {len(have_codes)}/{cfg.deep_top}，用 baostock 补缺 {len(need_df)} 只…")
+        extra = deep_check_from_baostock(need_df, cfg)
+        if not extra.empty:
+            deep = pd.concat([deep, extra], ignore_index=True) if not deep.empty else extra
+    deep_deg = len(deep) < cfg.deep_min_cov * cfg.deep_top
     print(f"      深度校验完成（{len(deep)} 只）")
+    if deep_deg:
+        print(f"      !! 深检覆盖 {len(deep)}/{cfg.deep_top} < {cfg.deep_min_cov:.0%}："
+              f"当日标 degraded，榜单不入 paper 台账", file=sys.stderr)
 
     # 深度加成 + 行业加成：合入精调分 score_adj，重新排名后再取 Top N。
     # score 保留为纯因子分（价值/质量/动量/低波动），归档回测口径一致、可归因；
@@ -349,12 +370,13 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     prov: dict = {}
     try:
         prov = provenance.provenance_block(cfg, first_pass, top)
-        if source == "eastmoney":
+        if source == "eastmoney" and not deep_deg:
             n_set = paper.settle(cfg, day)
             paper.record_day(cfg, day, top, wfp=wfp,
                              code_sha=(prov.get("env") or {}).get("code_sha", ""),
                              input_hash=prov.get("input_hash", ""),
-                             output_hash=prov.get("output_hash", ""))
+                             output_hash=prov.get("output_hash", ""),
+                             kline_cov=round(cov_turn / max(1, len(uni)), 3))
         else:
             n_set = paper.settle(cfg, day)
             print("      台账：降级榜单不入账（只结算历史批次）", file=sys.stderr)
@@ -386,7 +408,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         "wfp": wfp,
         "pit": (bt or {}).get("pit"),
         # 数据降级提示：东财接口故障时 source=sina 且关键字段缺失，分数不具可比性
-        "degraded": source != "eastmoney",
+        "degraded": bool(source != "eastmoney" or deep_deg),
     }
     # 标定纪律 + 数据完整度（与 pull 主链路同口径，报告头可读）
     try:
@@ -394,6 +416,10 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     except Exception:
         pass
     meta["kline_coverage"] = round(cov_turn / max(1, len(uni)), 3)
+    if kinfo:
+        meta["kline"] = {"by_source": kinfo.get("by_source"),
+                         "covered": kinfo.get("covered"), "total": kinfo.get("total"),
+                         "elapsed_s": kinfo.get("elapsed_s")}
     if qdiag:
         meta["data_quality"] = {"verdict": qdiag.get("verdict"),
                                  "warns": qdiag.get("warns") or [],

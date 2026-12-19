@@ -447,6 +447,21 @@ def apply_liquidity_filter(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     elif "turnover20" not in d.columns:
         print("      流动性硬约束跳过：快照无 turnover20 列（旧库/降级源），"
               "不按盘中换手误杀，全部保留")
+    # K 线缺失剔除（2026-12-19）：缺 turnover20 的票既躲过换手/成交额/波动过滤，低波因子
+    # 又只能记 0 中性 → 等于未验证就进打分池（12-18 有 43% 的打分池、14/50 只在榜）。
+    # 仅当整体覆盖 ≥ kline_required_min_cov 时启用，防全源熔断日把池子清空。
+    if getattr(cfg, "kline_required", False) and "turnover20" in d.columns and len(t20):
+        cov = float(t20.notna().mean())
+        if cov >= float(getattr(cfg, "kline_required_min_cov", 0.5)):
+            miss = _num_col(d, "turnover20").isna()
+            n_miss = int(miss.sum())
+            if n_miss:
+                d = d[~miss]
+                print(f"      K线缺失剔除 {n_miss} 只（K线覆盖 {cov:.0%}，"
+                      f"KLINE_REQUIRED），剩 {len(d)} 只")
+        else:
+            print(f"      K线覆盖 {cov:.0%} < {float(getattr(cfg, 'kline_required_min_cov', 0.5)):.0%}，"
+                  f"跳过 K线缺失剔除（避免把池子清空）")
     return d
 
 

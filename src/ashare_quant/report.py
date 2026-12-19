@@ -172,9 +172,17 @@ def _data_quality_warn(meta: dict, backtest: dict | None = None) -> str:
     if meta.get("lib_stale"):
         msgs.append(str(meta["lib_stale"]))
     cov = meta.get("kline_coverage")
+    kln = meta.get("kline") or {}
+    kbs = kln.get("by_source") or {}
+    n_fb = int(kbs.get("baostock") or 0) + int(kbs.get("tencent") or 0)
     if isinstance(cov, (int, float)) and cov < 0.9:
-        msgs.append(f"K 线覆盖 {float(cov) * 100:.0f}%（<90%）：turnover20/ret_120 缺失部分按中性处理，"
+        src_s = (f"源：东财 {int(kbs.get('eastmoney') or 0)} / baostock {int(kbs.get('baostock') or 0)}"
+                 f" / 腾讯 {int(kbs.get('tencent') or 0)}；") if kbs else ""
+        msgs.append(f"K 线覆盖 {float(cov) * 100:.0f}%（<90%）：{src_s}turnover20/ret_120 缺失部分按中性处理，"
                     f"流动性约束与动量因子不完整")
+    elif n_fb:
+        msgs.append(f"K 线备用源参与：baostock {int(kbs.get('baostock') or 0)} 只 / "
+                    f"腾讯 {int(kbs.get('tencent') or 0)} 只（东财对当前出口 IP 限封时自动兜底）")
     warn = meta.get("var_attr_warn") or []
     if warn:
         names = "、".join(_ATTR_NAMES.get(k, k) for k in warn)

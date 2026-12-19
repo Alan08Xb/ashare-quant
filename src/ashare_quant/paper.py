@@ -27,7 +27,7 @@ import pandas as pd
 from .config import Config
 
 LEDGER_COLS = ["date", "code", "name", "rank", "score", "score_adj", "weight",
-               "entry_px", "amt20", "bench_code", "bench_close",
+               "entry_px", "amt20", "kline_cov", "bench_code", "bench_close",
                "wfp", "code_sha", "input_hash", "output_hash", "recorded_at"]
 
 SETTLE_COLS = ["date", "code", "exit_date", "hold_days", "entry_px", "exit_px",
@@ -98,9 +98,12 @@ def bench_level(cfg: Config, day: str) -> float:
 def record_day(cfg: Config, day: str, top: pd.DataFrame, *,
                bench_code: str = "", bench_close: float = float("nan"),
                wfp: str = "", code_sha: str = "",
-               input_hash: str = "", output_hash: str = "") -> int:
+               input_hash: str = "", output_hash: str = "",
+               kline_cov: float = float("nan")) -> int:
     """把当日榜单写入台账。同日已入账 → 直接返回 0（不可变：绝不改写历史）。
 
+    kline_cov：入账当日的 K 线覆盖率（缺 K 线的票低波记中性、硬约束豁免，样本质量
+    随覆盖下降——2026-12-15 只有 20%、12-17/18 65%，结算统计时可据此剔除/加权）。
     返回新增行数。
     """
     if not getattr(cfg, "paper_enabled", True):
@@ -130,6 +133,7 @@ def record_day(cfg: Config, day: str, top: pd.DataFrame, *,
             "weight": r.get("weight", np.nan),
             "entry_px": r.get("price", np.nan),
             "amt20": r.get("amt20", np.nan),
+            "kline_cov": kline_cov,
             "bench_code": bench_code,
             "bench_close": bench_close,
             "wfp": wfp,

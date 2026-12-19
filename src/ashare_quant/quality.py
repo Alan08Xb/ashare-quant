@@ -36,7 +36,7 @@ _PCT_OUTLIER = 21.0
 
 HIST_COLS = ["date", "rows", "price_missing", "stopped", "pe_le0", "pct_outlier",
              "px_chk_fail", "ind_n", "med_pe", "med_pb", "med_roe", "med_mktcap",
-             "med_amount", "miss_amt20", "miss_turnover20", "verdict", "warns"]
+             "med_amount", "miss_amt20", "miss_turnover20", "kline_cov", "verdict", "warns"]
 
 
 def hist_path(cfg) -> str:
@@ -222,6 +222,32 @@ def record(cfg, day: str, diag: dict) -> str:
            [c for c in new.columns if c not in HIST_COLS]
     new.sort_values("date").to_csv(p, index=False, columns=cols, encoding="utf-8-sig")
     return p
+
+
+def record_kline(cfg, day: str, cov: float) -> str:
+    """把当日 K 线覆盖率并入 quality_hist.csv 当天那一行（跨日追踪覆盖趋势）。
+
+    K 线抓取发生在质量日报之后，所以是"补写同一行"而不是 record() 时一起写。
+    12-15/17/18 覆盖 20%/65%/65% 掉下来时，因为没有跨日记录，没人发现——补上这列。
+    """
+    try:
+        p = hist_path(cfg)
+        if not os.path.exists(p):
+            return ""
+        df = load_hist(cfg)
+        if df.empty or str(day) not in set(df["date"].astype(str)):
+            return ""
+        if "kline_cov" not in df.columns:
+            df["kline_cov"] = np.nan
+        idx = df.index[df["date"].astype(str) == str(day)]
+        df.loc[idx, "kline_cov"] = round(float(cov), 3)
+        df["kline_cov"] = pd.to_numeric(df["kline_cov"], errors="coerce")
+        cols = [c for c in HIST_COLS if c in df.columns] + \
+               [c for c in df.columns if c not in HIST_COLS]
+        df.sort_values("date").to_csv(p, index=False, columns=cols, encoding="utf-8-sig")
+        return p
+    except Exception:
+        return ""
 
 
 def save_day(cfg, day: str, diag: dict) -> str:

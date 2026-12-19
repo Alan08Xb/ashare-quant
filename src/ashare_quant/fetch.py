@@ -32,6 +32,8 @@ SINA_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.ph
             "Market_Center.getHQNodeData")
 # 个股历史 K 线（push2his）：供“组合历史净值”参考用
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+# 腾讯前复权日线（K 线备用源；东财限封家用 IP 时兜底，只需 close/volume）
+TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 # 个股财务指标（datacenter，F10）
 F10_URL = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
 
@@ -221,8 +223,14 @@ def fetch_market_snapshot(fs: str, fields: list[str]) -> tuple[pd.DataFrame, str
         return snap, "sina"
 
 
-def fetch_kline(code: str, beg: str, end: str, market: str = None) -> pd.DataFrame:
-    """拉取单只个股日 K 线（前复权）。beg/end 格式 YYYYMMDD。"""
+def fetch_kline(code: str, beg: str, end: str, market: str = None,
+                deadline: float | None = None, retries: int = 1) -> pd.DataFrame:
+    """拉取单只个股日 K 线（前复权）。beg/end 格式 YYYYMMDD。
+
+    2026-12-19：必须带 deadline 与 retries=1（逐镜像各试一次）。
+    旧实现 retries=4 × 10 个镜像 = 40 次尝试、每次 timeout=20s + 退避 → 单只失败票
+    最坏十几分钟，10 个抓取线程被死票占死，全市场覆盖卡在 65%、pull 拖到 23~43 分钟。
+    """
     if market is None:
         market = "1" if code.startswith(("6", "9")) else "0"
     secid = f"{market}.{code}"
@@ -230,7 +238,7 @@ def fetch_kline(code: str, beg: str, end: str, market: str = None) -> pd.DataFra
         "secid": secid, "klt": 101, "fqt": 1, "beg": beg, "end": end,
         "fields1": "f1,f2,f3,f4,f5,f6",
         "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-    }, alt_urls=KLINE_MIRRORS).get("data")
+    }, retries=retries, alt_urls=KLINE_MIRRORS, deadline=deadline).get("data")
     if not data or not data.get("klines"):
         return pd.DataFrame()
     cols = ["date", "open", "close", "high", "low", "volume", "amount",
@@ -396,105 +404,269 @@ def fetch_pool_turnovers(codes: list[str], beg: str, end: str,
     return out
 
 
-def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
-                           concurrency: int = 8, deadline: float | None = 240.0,
-                           window: int = 20) -> dict[str, dict]:
-    """一次抓取同时得到收盘价序列与 N 日换手均值：{code: {"close": Series, "turnover20": float}}。
+def _rec_stats(close: pd.Series, turnover: pd.Series | None = None,
+               amount: pd.Series | None = None, window: int = 20) -> dict | None:
+    """同一套前复权日线（index=交易日 Timestamp）→ K 线统计记录。
 
-    为什么合并：波动率因子要 close、流动性因子要 turnover20，两者来自同一个 K 线接口。
-    旧实现调两次（fetch_pool_closes + fetch_pool_turnovers）= 全市场请求数翻倍、两套
-    deadline 各自熔断，还会出现"波动率全覆盖但换手率只覆盖一半"的半残状态。
-
-    容错沿用：整体 deadline 熔断（带 timeout 的 as_completed）、未启动任务取消、
-    单只失败只丢这一只；缺失 code 的因子在 factors.standardize 里归 0（中性）。
+    {close: Series, turnover20, turnover5, amt20, absr20}；数据不足返回 None。
+    东财 / baostock / 腾讯 三个源都统一走这里，保证口径一致：
+      - turnover20/5：≥5 根才算；amt20 剔除当日 bar（盘中当日 K 线是部分成交会低估）；
+      - absr20：20 日日均|日收益|（%），≥10 根才算。
     """
-    import concurrent.futures as cf
-    out: dict[str, dict] = {}
-
-    def _parse(k: pd.DataFrame | None) -> dict | None:
-        """单只 K 线 → {close, turnover20, turnover5, amt20, absr20}；坏数据返回 None。"""
-        try:
-            if k is None or k.empty or "close" not in k.columns:
-                return None
-            close = pd.to_numeric(k["close"], errors="coerce")
-            close.index = pd.to_datetime(k["date"], errors="coerce")
-            close = close.dropna()
-            kf = pd.to_numeric(k.get("turnover"), errors="coerce").dropna()
-            rec: dict = {"close": close.sort_index()}
-            # 换手率 20 日均值（流动性约束）+ 5 日均值（热度信号）；≥5 根才算
+    try:
+        close = pd.to_numeric(pd.Series(close), errors="coerce")
+        close = close[close.notna() & close.index.notna()]
+        if close.empty:
+            return None
+        rec: dict = {"close": close.sort_index()}
+        if turnover is not None:
+            kf = pd.to_numeric(pd.Series(turnover), errors="coerce").dropna()
             if len(kf) >= 5:
                 rec["turnover20"] = float(kf.tail(window).mean())
                 rec["turnover5"] = float(kf.tail(5).mean())
-            # 20 日均成交额（元）：结构化流动性口径，权威门槛用（min_amount）。
-            # 盘中 K 线最后一根是"今日部分成交"，计入会系统性低估 → 剔除当日 bar；
-            # 新股历史不足 5 根不给值（下游视为未知→保留，不用盘中速率猜）。
-            amt = pd.to_numeric(k.get("amount"), errors="coerce")
-            if amt is not None and amt.notna().sum() >= 5:
-                days = pd.to_datetime(k["date"], errors="coerce").dt.date
-                today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
-                hist = amt[amt.notna().values & (days < today).values]
+        if amount is not None:
+            amt = pd.to_numeric(pd.Series(amount), errors="coerce").dropna()
+            if len(amt) >= 5:
+                today = pd.Timestamp(dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date())
+                hist = amt[amt.index < today]
                 if len(hist) >= 5:
                     rec["amt20"] = float(hist.tail(window).mean())
-            # 20 日日均|日收益|（%）：暴涨暴跌剔除（InStock 低ATR成长口径）
-            r = close.pct_change().dropna().abs() * 100.0
-            if len(r) >= 10:
-                rec["absr20"] = float(r.tail(window).mean())
-            return rec
+        r = rec["close"].pct_change().dropna().abs() * 100.0
+        if len(r) >= 10:
+            rec["absr20"] = float(r.tail(window).mean())
+        return rec
+    except Exception:
+        return None
+
+
+def _bs_symbol(code: str) -> str:
+    """baostock 代码前缀：6/9→sh，4/8→bj，其余→sz。"""
+    c = str(code).zfill(6)
+    if c.startswith(("6", "9")):
+        return "sh." + c
+    if c.startswith(("4", "8")):
+        return "bj." + c
+    return "sz." + c
+
+
+def fetch_bs_kline_stats(code: str, beg: str, end: str, window: int = 20) -> dict | None:
+    """备用 K 线源①baostock（前复权日线含 turn/amount → 换手/amt20 精确）。
+
+    登录失败/无数据/异常一律返回 None（绝不外抛）。串行 ~0.23 s/只。
+    """
+    try:
+        from . import baostock_src as bsrc
+        bs = bsrc._session()
+        b = dt.datetime.strptime(str(beg), "%Y%m%d").strftime("%Y-%m-%d")
+        e = dt.datetime.strptime(str(end), "%Y%m%d").strftime("%Y-%m-%d")
+        rs = bs.query_history_k_data_plus(
+            _bs_symbol(code), "date,close,amount,turn",
+            start_date=b, end_date=e, frequency="d", adjustflag="2")
+        rows = bsrc._iter_rows(rs)
+        if not rows:
+            return None
+        df = pd.DataFrame(rows)
+        idx = pd.to_datetime(df["date"], errors="coerce")
+        return _rec_stats(
+            pd.Series(pd.to_numeric(df["close"], errors="coerce").values, index=idx),
+            pd.Series(pd.to_numeric(df["turn"], errors="coerce").values, index=idx),
+            pd.Series(pd.to_numeric(df["amount"], errors="coerce").values, index=idx),
+            window)
+    except Exception:
+        return None
+
+
+def fetch_tencent_kline(code: str, beg: str, end: str, timeout: float = 8.0) -> pd.DataFrame:
+    """备用 K 线源②腾讯前复权日线（快，仅 close/volume；无换手/成交额）。
+
+    返回列 date/open/close/high/low/volume(手)，只保留 [beg, end] 内；失败返回空表。
+    腾讯 qfqday 行顺序：date, open, close, high, low, volume（已实测与 baostock 对得上）。
+    """
+    c = str(code).zfill(6)
+    sym = (("sh" if c.startswith(("6", "9")) else ("bj" if c.startswith(("4", "8")) else "sz")) + c)
+    try:
+        r = requests.get(TENCENT_KLINE_URL, params={"param": f"{sym},day,,,330,qfq"},
+                         headers={"User-Agent": UA}, timeout=timeout)
+        r.raise_for_status()
+        d = (r.json().get("data") or {}).get(sym) or {}
+        rows = d.get("qfqday") or d.get("day") or []
+        lo = pd.to_datetime(str(beg), format="%Y%m%d", errors="coerce")
+        hi = pd.to_datetime(str(end), format="%Y%m%d", errors="coerce")
+        recs = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                continue
+            t = pd.to_datetime(row[0], errors="coerce")
+            if pd.isna(t) or (pd.notna(lo) and t < lo) or (pd.notna(hi) and t > hi):
+                continue
+            recs.append({"date": t, "open": row[1], "close": row[2], "high": row[3],
+                         "low": row[4], "volume": row[5]})
+        if not recs:
+            return pd.DataFrame()
+        out = pd.DataFrame(recs)
+        for col in ("open", "close", "high", "low", "volume"):
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+        return out.dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+
+def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
+                           concurrency: int = 8, deadline: float | None = 240.0,
+                           window: int = 20,
+                           call_deadline: float | None = 8.0,
+                           bs_budget: float = 300.0,
+                           use_fallback: bool = True,
+                           info: dict | None = None) -> dict[str, dict]:
+    """一次抓取同时得到收盘价序列与 N 日换手均值：{code: {"close": Series, "turnover20": float}}。
+
+    K 线源链（2026-12-19 起）：东财（主，镜像轮换）→ baostock（换手/amt20 精确，串行
+    ~0.23s/只，受 bs_budget 整体预算约束）→ 腾讯前复权日线（快，只有 close/volume →
+    波动率/动量/absr20 可用，换手/amt20 仍缺）。东财对家用出口 IP 会阵发限封（全镜像
+    0.1s RST），单源覆盖曾掉到 20%~65%，必须多源兜底。
+    每只东财请求带 call_deadline（默认 8s，逐镜像各试 1 次）——旧实现无 deadline、
+    40 次重试，单只死票能卡十几分钟，把整轮抓取拖死。
+
+    info（可选 dict）：回填 {"by_source": {eastmoney/baostock/tencent: n},
+    "covered": n, "total": n, "elapsed_s": 秒}，供 meta 记录与报告披露。
+    """
+    import concurrent.futures as cf
+    out: dict[str, dict] = {}
+    src: dict[str, str] = {}
+    t0 = time.time()
+
+    def _parse(k: pd.DataFrame | None) -> dict | None:
+        """东财 K 线 DataFrame → _rec_stats。坏数据返回 None。"""
+        try:
+            if k is None or k.empty or "close" not in k.columns:
+                return None
+            idx = pd.to_datetime(k["date"], errors="coerce")
+            turn = pd.to_numeric(k.get("turnover"), errors="coerce") if "turnover" in k.columns else None
+            amt = pd.to_numeric(k.get("amount"), errors="coerce") if "amount" in k.columns else None
+            close = pd.Series(pd.to_numeric(k["close"], errors="coerce").values, index=idx)
+            if turn is not None:
+                turn = pd.Series(turn.values, index=idx)
+            if amt is not None:
+                amt = pd.Series(amt.values, index=idx)
+            return _rec_stats(close, turn, amt, window)
         except Exception:
             return None
 
+    def _add(c: str, rec: dict | None, s: str) -> None:
+        if rec and c not in out:
+            out[c] = rec
+            src[c] = s
+
     ex = cf.ThreadPoolExecutor(max_workers=concurrency)
-    t0 = time.time()
     try:
-        fut = {ex.submit(fetch_kline, c, beg, end): c for c in codes}
+        fut = {ex.submit(fetch_kline, c, beg, end, None, call_deadline, 1): c for c in codes}
         remaining = (deadline - (time.time() - t0)) if deadline is not None else None
         for f in cf.as_completed(fut, timeout=remaining):
             c = fut[f]
-            rec = _parse(f.result() if not f.exception() else None)
-            if rec:
-                out[c] = rec
+            try:
+                rec = _parse(f.result() if not f.exception() else None)
+            except Exception:
+                rec = None
+            _add(c, rec, "eastmoney")
             if deadline is not None and (time.time() - t0) > deadline:
                 print(f"[kline] 已达 {deadline:.0f}s 整体熔断，覆盖 {len(out)}/{len(codes)} 只，"
-                      f"其余走缺失中性…", file=sys.stderr)
+                      f"其余走备用源/缺失中性…", flush=True)
                 break
     except cf.TimeoutError:
-        print(f"[kline] 熔断，覆盖 {len(out)}/{len(codes)} 只…", file=sys.stderr)
+        print(f"[kline] 熔断，覆盖 {len(out)}/{len(codes)} 只…", flush=True)
     finally:
         # 取消排队中未启动的任务；in-flight 的在进程退出时由 Python 兜底 join
         ex.shutdown(wait=False, cancel_futures=True)
-    # 补一轮（2026-12 附加①）：主循环跑完（或整体熔断）后，对缺失的票再抓一次。
-    # 东财连接重置按主机分别发生，第二轮换个时间点常能补上；12-10 实测单轮覆盖 72%→89%，
-    # 28% 的票 turnover20/ret_120 缺失会让流动性约束与 12-1 动量静默失效。
-    # 补抓有独立预算（不要求主循环还有剩余时间）——熔断往往正是因为有票卡住，
-    # 若只在"还有余量"时才补，恰恰是覆盖率最低的时候补不上。
-    missing = [c for c in codes if c not in out]
-    for rnd in (1, 2):
-        if not missing:
-            break
-        retry_budget = max(150.0, (deadline or 0) * 0.6)
-        print(f"[kline] 补抓第 {rnd} 轮：缺口 {len(missing)} 只（预算 {retry_budget:.0f}s）…",
-              file=sys.stderr)
-        ex2 = cf.ThreadPoolExecutor(max_workers=max(4, int(concurrency * 0.8)))
-        try:
-            fut2 = {ex2.submit(fetch_kline, c, beg, end): c for c in missing}
-            for f in cf.as_completed(fut2, timeout=retry_budget):
-                try:
-                    rec = _parse(f.result())
-                except Exception:
-                    rec = None
-                if rec:
-                    out[fut2[f]] = rec
-        except cf.TimeoutError:
-            pass
-        finally:
-            ex2.shutdown(wait=False, cancel_futures=True)
-        still = [c for c in missing if c not in out]
-        print(f"[kline] 补抓第 {rnd} 轮后覆盖 {len(out)}/{len(codes)} 只", file=sys.stderr)
-        if len(still) >= len(missing):   # 一轮没补上任何票 → 源在挂，别再耗
-            break
-        missing = still
-    return out
 
+    # 补一轮：东财连接重置按主机分别发生，换个时间点常能补上一部分。
+    # 2026-12-19：主循环一只都没成功 = 源头整片被限封 → 不再空跑两轮补抓（白耗 7 分钟）。
+    missing = [c for c in codes if c not in out]
+    if missing and out:
+        for rnd in (1, 2):
+            if not missing:
+                break
+            retry_budget = max(150.0, (deadline or 0) * 0.6)
+            print(f"[kline] 补抓第 {rnd} 轮：缺口 {len(missing)} 只（预算 {retry_budget:.0f}s）…",
+                  flush=True)
+            ex2 = cf.ThreadPoolExecutor(max_workers=max(4, int(concurrency * 0.8)))
+            try:
+                fut2 = {ex2.submit(fetch_kline, c, beg, end, None, call_deadline, 1): c for c in missing}
+                for f in cf.as_completed(fut2, timeout=retry_budget):
+                    c2 = fut2[f]
+                    try:
+                        rec = _parse(f.result())
+                    except Exception:
+                        rec = None
+                    _add(c2, rec, "eastmoney")
+            except cf.TimeoutError:
+                pass
+            finally:
+                ex2.shutdown(wait=False, cancel_futures=True)
+            still = [c for c in missing if c not in out]
+            print(f"[kline] 补抓第 {rnd} 轮后覆盖 {len(out)}/{len(codes)} 只", flush=True)
+            if len(still) >= len(missing):   # 一轮没补上任何票 → 源在挂，别再耗
+                break
+            missing = still
+
+    # ---- 备用源① baostock：换手/amt20 精确；串行，受整体预算约束 ----
+    missing = [c for c in codes if c not in out]
+    if missing and use_fallback:
+        from . import baostock_src as _bsrc
+        t_bs = time.time()
+        n_bs0 = len(out)
+        if getattr(_bsrc, "_login_failed", None):
+            print(f"[kline] baostock 登录此前已失败（{_bsrc._login_failed}），跳过", flush=True)
+        elif bs_budget and bs_budget > 0:
+            print(f"[kline] baostock 补抓 {len(missing)} 只（预算 {bs_budget:.0f}s，串行）…", flush=True)
+            for c in missing:
+                if (time.time() - t_bs) > bs_budget:
+                    print(f"[kline] baostock 达预算，已补 {len(out) - n_bs0} 只", flush=True)
+                    break
+                if getattr(_bsrc, "_login_failed", None):
+                    break
+                _add(c, fetch_bs_kline_stats(c, beg, end, window), "baostock")
+        missing = [c for c in codes if c not in out]
+        print(f"[kline] baostock 后覆盖 {len(out)}/{len(codes)} 只（补上 {len(out) - n_bs0} 只）",
+              flush=True)
+
+    # ---- 备用源② 腾讯：快，只有 close/volume → 波动率/动量/absr20 ----
+    if missing and use_fallback:
+        n_tx0 = len(out)
+        ex3 = cf.ThreadPoolExecutor(max_workers=max(4, int(concurrency * 0.8)))
+        try:
+            fut3 = {ex3.submit(fetch_tencent_kline, c, beg, end): c for c in missing}
+            try:
+                for f in cf.as_completed(fut3, timeout=120):
+                    c = fut3[f]
+                    try:
+                        k = f.result()
+                    except Exception:
+                        k = None
+                    if k is None or k.empty:
+                        continue
+                    kk = k.set_index("date")
+                    _add(c, _rec_stats(kk["close"], None, None, window), "tencent")
+            except cf.TimeoutError:
+                pass
+        finally:
+            ex3.shutdown(wait=False, cancel_futures=True)
+        print(f"[kline] 腾讯后覆盖 {len(out)}/{len(codes)} 只（补上 {len(out) - n_tx0} 只）",
+              flush=True)
+
+    elapsed = time.time() - t0
+    by_src = {"eastmoney": sum(1 for v in src.values() if v == "eastmoney"),
+              "baostock": sum(1 for v in src.values() if v == "baostock"),
+              "tencent": sum(1 for v in src.values() if v == "tencent")}
+    print(f"[kline] 完成 覆盖 {len(out)}/{len(codes)} 只 · 东财 {by_src['eastmoney']} / "
+          f"baostock {by_src['baostock']} / 腾讯 {by_src['tencent']} · 用时 {elapsed:.0f}s", flush=True)
+    if len(out) < 0.9 * len(codes):
+        print(f"[kline] !! 覆盖 {len(out) / max(1, len(codes)):.0%} < 90%：缺 K 线的票 "
+              f"turnover20/ret_120 缺失（见 KLINE_REQUIRED / 报告红条）", flush=True)
+    if info is not None:
+        info.clear()
+        info.update({"by_source": by_src, "covered": len(out), "total": len(codes),
+                     "elapsed_s": round(elapsed, 1)})
+    return out
 
 def fetch_top_holders(code: str, size: int = 20) -> pd.DataFrame:
     """十大股东（含是否新进 HOLDER_NEW）。取多期用于比较新增。"""

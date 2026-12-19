@@ -53,7 +53,9 @@ def code_sha() -> str:
             return ""
         sha = out.stdout.strip()
         try:
-            st = subprocess.run(["git", "status", "--porcelain"],
+            # 只认**已跟踪**文件的改动：.env / nas_cron.sh 等未跟踪部署文件会让每天的
+            # 产物都标 -dirty，把真正的代码脏改淹掉（2026-12-19 发现 NAS 每天都是 -dirty）。
+            st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
                                 capture_output=True, text=True, timeout=5)
             if st.stdout.strip():
                 sha += "-dirty"
