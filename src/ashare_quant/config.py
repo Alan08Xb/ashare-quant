@@ -300,6 +300,12 @@ class Config:
         # 采样温度：0 = 确定性输出（2026-12-09 修：0.4 下同票跨 run 解读不同，
         # "优质/一般"档位翻来覆去。AI 卡一致性优先于文采）
         self.ai_temperature: float = _env("AI_TEMPERATURE", 0.0)
+        # 备用模型（与主模型共用同一 AI_BASE_URL / AI_API_KEY，逗号分隔，按序兜底）。
+        # 主模型超时/5xx/4xx/空响应时自动切下一个，避免整段 AI 解读降级成程序摘要
+        # （2026-12-21 NVIDIA 400、12-22 前多次 Read timed out）。例：'modelA,modelB'。
+        self.ai_fallback_models: list[str] = [
+            m.strip() for m in (os.environ.get("AI_FALLBACK_MODELS") or "").split(",") if m.strip()
+        ]
         self.ai_timeout: int = _env("AI_TIMEOUT", 90)
         # 流式请求：默认关。2026-12-11 实测：当前 NVIDIA 模型流式返回的 JSON 不完整
         # （digest 两次解析失败），非流式一次成功——NVIDIA 这类推理型托管模型别开。

@@ -457,30 +457,62 @@ def _chat_once(cfg: Config, payload: dict, stream: bool) -> str:
     return _parse_content(r.json(), cfg)
 
 
-def _call(cfg: Config, prompt: str) -> str:
-    payload = {"model": cfg.ai_model,
-               "messages": [{"role": "system", "content": _SYSTEM},
-                            {"role": "user", "content": prompt}],
-               "temperature": cfg.ai_temperature, "max_tokens": cfg.ai_max_tokens}
+def _ai_models(cfg: Config) -> list[str]:
+    """候选模型（去重保序）：主模型 AI_MODEL → AI_FALLBACK_MODELS。"""
+    raw = [getattr(cfg, "ai_model", "") or ""]
+    raw += list(getattr(cfg, "ai_fallback_models", None) or [])
+    out: list[str] = []
+    for m in raw:
+        m = str(m).strip()
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def _call(cfg: Config, prompt: str, start: int = 0) -> str:
+    """调用模型。主模型失败（超时/4xx/5xx/空内容）→ 按 AI_FALLBACK_MODELS 顺序兜底。
+
+    start: 从候选列表第几个模型开始（_call_json 第二次尝试时用来直接换下一个模型）。
+    """
     stream = bool(getattr(cfg, "ai_stream", True))
+    models = _ai_models(cfg)
+    if not models:
+        raise RuntimeError("未配置 AI_MODEL")
+    start = max(0, min(int(start), len(models) - 1))
     last: Exception | None = None
-    for attempt in range(2):
-        t0 = time.time()
-        try:
-            return _chat_once(cfg, payload, stream)
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
-                requests.exceptions.HTTPError) as e:
-            elapsed = time.time() - t0
-            last = e
-            # 只对「快速失败」重试：>30s 的读超时=服务慢/排队，重试大概率再白等 5 分钟，
-            # 直接放弃走降级；4xx（401/404/模型下线）重试无意义。
-            if isinstance(e, requests.exceptions.Timeout) and elapsed > 30:
-                break
-            if isinstance(e, requests.exceptions.HTTPError) and e.response is not None \
-                    and e.response.status_code < 500:
-                break
-            print(f"[ai] 网络异常（第{attempt + 1}次重试，已等{elapsed:.0f}s）：{e}", file=sys.stderr)
-            time.sleep(2)
+    for idx in range(start, len(models)):
+        model = models[idx]
+        payload = {"model": model,
+                   "messages": [{"role": "system", "content": _SYSTEM},
+                                {"role": "user", "content": prompt}],
+                   "temperature": cfg.ai_temperature, "max_tokens": cfg.ai_max_tokens}
+        last = None
+        for attempt in range(2):
+            t0 = time.time()
+            try:
+                out = _chat_once(cfg, payload, stream)
+                if model != models[0]:
+                    print(f"[ai] 备用模型生效：{model}", file=sys.stderr)
+                return out
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                    requests.exceptions.HTTPError, RuntimeError) as e:
+                elapsed = time.time() - t0
+                last = e
+                # 只对「快速失败」重试：>30s 的读超时=服务慢/排队，重试大概率再白等 5 分钟，
+                # 直接放弃走备用模型/降级；4xx（401/404/模型下线）重试无意义，换下一个模型。
+                if isinstance(e, requests.exceptions.Timeout) and elapsed > 30:
+                    break
+                if isinstance(e, requests.exceptions.HTTPError) and e.response is not None \
+                        and e.response.status_code < 500:
+                    break
+                if isinstance(e, RuntimeError):
+                    break   # 空 content / 只有思考过程：同模型重试无意义
+                print(f"[ai] 网络异常（第{attempt + 1}次重试，已等{elapsed:.0f}s）：{e}",
+                      file=sys.stderr)
+                time.sleep(2)
+        if idx + 1 < len(models):
+            print(f"[ai] 模型 {model} 失败（{type(last).__name__ if last else '?'}: "
+                  f"{str(last)[:160]}），切换备用模型 {models[idx + 1]}", file=sys.stderr)
     assert last is not None
     raise last
 
@@ -756,9 +788,9 @@ def _call_json(cfg: Config, prompt: str, allow: dict[str, str], name: str) -> di
     obj: dict = {}
     problems: list[str] = []
     for attempt in range(2):
-        text = _call(cfg, prompt if attempt == 0 else
-                     prompt + "\n\n【上一次输出不合规，请修正后重新输出完整 JSON】\n"
-                     + "；".join(problems[:8]))
+        text = _call(cfg, prompt) if attempt == 0 else \
+            _call(cfg, prompt + "\n\n【上一次输出不合规，请修正后重新输出完整 JSON】\n"
+                  + "；".join(problems[:8]), start=attempt)
         try:
             obj = _parse_json(text)
         except Exception as e:
