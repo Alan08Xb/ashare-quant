@@ -179,6 +179,42 @@ def test_verify_repro_legacy_hash_detects_object_col():
 def test_env_fingerprint_has_versions():
     env = provenance.env_fingerprint()
     assert env["pandas"] and env["numpy"] and env["python"].startswith("3.")
+    assert len(env.get("src_hash", "")) == 12
+
+
+def test_src_hash_is_content_based_and_crlf_stable():
+    """src_hash 只由包内 .py 内容决定：与 commit/git 状态无关，与行尾无关。"""
+    import hashlib
+    from pathlib import Path
+
+    pkg = Path(provenance.__file__).resolve().parent
+    h = hashlib.sha256()
+    for p in sorted(pkg.rglob("*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        h.update(p.relative_to(pkg).as_posix().encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+        h.update(b"\0")
+    assert provenance.src_hash() == h.hexdigest()[:12]
+
+
+def test_lib_stale_reason_prefers_src_hash_over_commit_sha():
+    """同代码不同 commit（merge/每日提交）不该报 stale；内容变了才报。"""
+    # 12-22 实测场景：库 commit fa8fa74，Actions 检出 merge commit 8ef207e，src 相同
+    assert provenance.lib_stale_reason(
+        {"code_sha": "fa8fa74-dirty", "src_hash": "aaaaaaaaaaaa"},
+        "8ef207e", "aaaaaaaaaaaa") == ""
+    # 内容真的变了 → 报红条
+    r = provenance.lib_stale_reason(
+        {"code_sha": "fa8fa74", "src_hash": "aaaaaaaaaaaa"},
+        "8ef207e", "bbbbbbbbbbbb")
+    assert r and "aaaaaaaaaaaa" in r and "bbbbbbbbbbbb" in r
+    # 旧库（无 src_hash）回退 commit sha 比较
+    assert provenance.lib_stale_reason({"code_sha": "abc1234"}, "abc1234", "x") == ""
+    assert provenance.lib_stale_reason({"code_sha": "abc1234"}, "def5678", "x") != ""
+    # 完全没有 provenance → 报红条
+    assert provenance.lib_stale_reason(None, "abc1234", "x") != ""
 
 
 # ---------------- 13 paper 台账 ----------------

@@ -7,6 +7,7 @@ import os
 import sys
 
 import pandas as pd
+import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -162,3 +163,121 @@ def test_digest_length_cap(monkeypatch):
     md = ai.digest(cfg, top, deep, {})
     assert _digest_chars(md) <= cfg.ai_digest_chars + 30
     assert calls["n"] == 2        # 两阶段各调用一次
+
+
+# ---------- 备用模型兜底（2026-12-22） ----------
+
+def _mk_cfg(models=("modelA", "modelB", "modelC")):
+    cfg = Config()
+    cfg.ai_model = models[0]
+    cfg.ai_fallback_models = list(models[1:])
+    cfg.ai_api_key = "k"
+    cfg.ai_timeout = 5
+    return cfg
+
+
+def test_ai_models_order_and_dedup():
+    cfg = _mk_cfg()
+    assert ai._ai_models(cfg) == ["modelA", "modelB", "modelC"]
+    cfg.ai_fallback_models = ["", "modelA", " modelB "]
+    assert ai._ai_models(cfg) == ["modelA", "modelB"]
+
+
+def test_config_fallback_models_env(monkeypatch):
+    monkeypatch.setenv("AI_FALLBACK_MODELS", " mA , ,mB ")
+    cfg = Config()
+    assert cfg.ai_fallback_models == ["mA", "mB"]
+
+
+def test_call_falls_back_on_4xx(monkeypatch):
+    """主模型 404/400（模型下线/不存在）立刻切备用，不在同一模型上重试。"""
+    cfg = _mk_cfg()
+    seen = []
+    resp = requests.Response()
+    resp.status_code = 404
+
+    def fake_chat(c, payload, stream):
+        seen.append(payload["model"])
+        if payload["model"] == "modelA":
+            raise requests.exceptions.HTTPError("404 model not found", response=resp)
+        return "ok from " + payload["model"]
+
+    monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    assert ai._call(cfg, "p") == "ok from modelB"
+    assert seen == ["modelA", "modelB"]
+
+
+def test_call_falls_back_on_slow_timeout(monkeypatch):
+    """读超时 >30s：不等第二次（再白等 5 分钟），直接切备用模型。"""
+    cfg = _mk_cfg()
+    seen = []
+    clock = {"t": 0.0}
+
+    def fake_time():
+        clock["t"] += 100.0
+        return clock["t"]
+
+    def fake_chat(c, payload, stream):
+        seen.append(payload["model"])
+        if payload["model"] == "modelA":
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return "ok from " + payload["model"]
+
+    monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    monkeypatch.setattr(ai.time, "time", fake_time)
+    assert ai._call(cfg, "p") == "ok from modelB"
+    assert seen == ["modelA", "modelB"]
+
+
+def test_call_falls_back_on_empty_content(monkeypatch):
+    """空 content / 只有思考内容（RuntimeError）：同模型重试无意义，直接切。"""
+    cfg = _mk_cfg()
+    seen = []
+
+    def fake_chat(c, payload, stream):
+        seen.append(payload["model"])
+        if payload["model"] == "modelA":
+            raise RuntimeError("模型只返回了思考过程、正文未生成")
+        return "ok from " + payload["model"]
+
+    monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    assert ai._call(cfg, "p") == "ok from modelB"
+    assert seen == ["modelA", "modelB"]
+
+
+def test_call_all_models_fail_raises_last(monkeypatch):
+    """三个模型全挂：抛最后一个异常（交给 ai_interpret 降级成程序摘要）。"""
+    cfg = _mk_cfg()
+    seen = []
+
+    def fake_chat(c, payload, stream):
+        seen.append(payload["model"])
+        resp = requests.Response()
+        resp.status_code = 503
+        raise requests.exceptions.HTTPError("503 busy " + payload["model"], response=resp)
+
+    monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    monkeypatch.setattr(ai.time, "sleep", lambda *_: None)
+    try:
+        ai._call(cfg, "p")
+        raise AssertionError("应当抛异常")
+    except requests.exceptions.HTTPError as e:
+        assert "modelC" in str(e)
+    assert seen == ["modelA", "modelA", "modelB", "modelB", "modelC", "modelC"]
+
+
+def test_call_json_second_attempt_switches_model(monkeypatch):
+    """模型输出不是 JSON：第二次尝试换下一个模型（start=1）而不是死磕主模型。"""
+    cfg = _mk_cfg()
+    starts = []
+
+    def fake_call(c, prompt, start=0):
+        starts.append(start)
+        if start == 0:
+            return "完全不是 JSON"
+        return json.dumps({"verdict": "ok"}, ensure_ascii=False)
+
+    monkeypatch.setattr(ai, "_call", fake_call)
+    obj = ai._call_json(cfg, "p", {"301716": "x"}, "测试")
+    assert obj["verdict"] == "ok"
+    assert starts == [0, 1]

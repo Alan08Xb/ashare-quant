@@ -512,12 +512,11 @@ def _run_from_db(day: str, cfg: Config, print_top_only: bool) -> pd.DataFrame:
     try:
         from . import provenance as prov_mod
         cur_sha = prov_mod.code_sha()
-        lib_sha = str((((meta.get("provenance") or {}).get("env") or {})
-                       .get("code_sha")) or "")
-        if lib_sha and cur_sha and lib_sha != cur_sha:
-            meta["lib_stale"] = f"库产物由 {lib_sha} 生成，当前代码 {cur_sha}：成本/净值/对照基准等新指标未包含"
-        elif not lib_sha:
-            meta["lib_stale"] = "库产物无 provenance（旧代码生成）：成本/净值/对照基准等新指标未包含"
+        cur_src = prov_mod.src_hash()
+        lib_env = ((meta.get("provenance") or {}).get("env") or {})
+        msg = prov_mod.lib_stale_reason(lib_env, cur_sha, cur_src)
+        if msg:
+            meta["lib_stale"] = msg
     except Exception:
         pass
     # 旧版 NAS 库 meta 缺新字段（12-10 前产物无 report_period/var_attr/kline_coverage）：

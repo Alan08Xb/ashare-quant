@@ -47,6 +47,10 @@ jobs:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
           AI_MODEL: ${{ secrets.AI_MODEL }}
+          # 备用模型（逗号分隔，与主模型共用同一 AI_BASE_URL / AI_API_KEY，按序兜底）：
+          # 主模型超时/4xx/5xx/空响应时自动切下一个，避免整段 AI 解读降级成程序摘要。
+          # 写在 Secrets 里（AI_FALLBACK_MODELS），同 AI_MODEL 一样不放明文。
+          AI_FALLBACK_MODELS: ${{ secrets.AI_FALLBACK_MODELS }}
           # NVIDIA 平台托管第三方模型（minimax 等）排队/生成慢，默认 90s 会 Read timed out
           AI_TIMEOUT: '300'
           # 流式请求：默认关（当前 NVIDIA 模型流式输出 JSON 不完整，实测 12-11）；
