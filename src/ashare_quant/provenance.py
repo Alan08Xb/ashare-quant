@@ -28,6 +28,7 @@ import platform
 import subprocess
 import sys
 from functools import lru_cache
+from pathlib import Path
 
 import pandas as pd
 
@@ -66,6 +67,59 @@ def code_sha() -> str:
         return ""
 
 
+@lru_cache(maxsize=1)
+def src_hash() -> str:
+    """代码包内容指纹（sha256 前 12 位）：只算 ashare_quant 包内的 .py 文件。
+
+    为什么不用 commit sha（code_sha）做『库是否旧代码产物』的判据：数据仓 commit
+    （NAS）和网页报告 commit（Actions）每天各一条，merge 之后同一份 src 的 HEAD sha
+    必然不同——2026-12-22 实测库 commit fa8fa74 vs Actions 检出的 merge commit 8ef207e，
+    `git diff fa8fa74 8ef207e -- src/` 为空，红条却报『库产物由旧代码生成』。
+    内容哈希只在真的改了 .py 时变化，与 git 状态（merge/dirty）无关。
+    CRLF→LF 归一，避免 Windows 检出与 NAS/Actions（Linux）行尾差异造成假失配。
+    非 git 环境也能算；目录读不到时返回空串，不报错。
+    """
+    try:
+        pkg = Path(__file__).resolve().parent
+        h = hashlib.sha256()
+        for p in sorted(pkg.rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            h.update(p.relative_to(pkg).as_posix().encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+            h.update(b"\0")
+        return h.hexdigest()[:12]
+    except Exception:
+        return ""
+
+
+def lib_stale_reason(lib_env: dict | None, cur_sha: str, cur_src: str) -> str:
+    """库产物是否由旧代码生成 → 红条文案（空串 = 新鲜）。
+
+    判据优先级：包内容哈希（src_hash）> commit sha。commit sha 会被『每天 NAS/Actions
+    各提交一次 + merge』改写而不改一行代码，只比 commit 会误报（2026-12-22 实测）。
+    旧库（无 src_hash）回退 commit sha 比较，保证老文案语义不变。
+    """
+    lib_env = lib_env or {}
+    lib_sha = str(lib_env.get("code_sha") or "")
+    lib_src = str(lib_env.get("src_hash") or "")
+    if lib_src and cur_src:
+        if lib_src != cur_src:
+            return (f"库产物代码包指纹 {lib_src} ≠ 当前 {cur_src}"
+                    f"（commit {lib_sha or '?'} → {cur_sha or '?'}）："
+                    f"成本/净值/对照基准等新指标未包含")
+        return ""
+    if lib_sha and cur_sha:
+        if lib_sha != cur_sha:
+            return (f"库产物由 {lib_sha} 生成，当前代码 {cur_sha}："
+                    f"成本/净值/对照基准等新指标未包含")
+        return ""
+    if not lib_sha and not lib_src:
+        return "库产物无 provenance（旧代码生成）：成本/净值/对照基准等新指标未包含"
+    return ""
+
+
 def env_fingerprint() -> dict:
     """解释器 + 关键库版本 + 平台 + git commit。缺库不报错。"""
     fp = {
@@ -82,6 +136,9 @@ def env_fingerprint() -> dict:
     sha = code_sha()
     if sha:
         fp["code_sha"] = sha
+    sh = src_hash()
+    if sh:
+        fp["src_hash"] = sh
     return fp
 
 
