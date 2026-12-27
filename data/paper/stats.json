@@ -1,10 +1,10 @@
 {
-  "generated": "2026-12-25T04:11:55",
+  "generated": "2026-12-23T10:05:36",
   "ok": false,
-  "recorded_days": 7,
+  "recorded_days": 8,
   "settled_days": 0,
   "records": 0,
   "horizon": 20,
-  "pending": 7,
+  "pending": 8,
   "next_settle": ""
 }
