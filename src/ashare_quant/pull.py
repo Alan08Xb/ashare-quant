@@ -23,7 +23,7 @@ from .backtest import run_backtest
 from .config import Config
 from .factors import (add_momentum_columns, annualized_vol, attribution_block,
                       compute_factors, weight_fingerprint)
-from .fetch import fetch_pool_kline_stats, fetch_snapshot
+from .fetch import Push2RateLimitError, fetch_pool_kline_stats, fetch_snapshot
 from . import history
 from . import staticdb
 from . import benchmark
@@ -72,6 +72,8 @@ def _eastmoney_snapshot(cfg: Config, retry_times: int | None = None,
             if snap.empty:
                 raise RuntimeError("东财快照为空（可能非交易日或接口异常）")
             return snap
+        except Push2RateLimitError:
+            raise   # 限流不是抖动：立刻停手（重试只会延长封禁），由 pull() 判失败/冷却
         except Exception as e:
             if not _retryable(e):
                 raise                     # 永久错误（参数/字段错等）：立即失败，不重试
@@ -88,16 +90,23 @@ def _eastmoney_snapshot(cfg: Config, retry_times: int | None = None,
     raise RuntimeError("unreachable")
 
 
-def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
+def pull(cfg: Config | None = None, *, fast: bool = False,
+         day: str | None = None) -> int:
     """东财拉取任务主入口。返回退出码：0=成功落库；2=拉取失败(分析侧将降级)。
 
+    day=YYYYMMDD 可指定落库日期（默认今天；补历史日/周末复跑用，`--day`）。
     fast=True：保险重拉模式——GitHub Actions 收到 dispatch 但当日东财数据未落库时，
     在 Actions 上给东财第二次机会。快照重试收紧为 1×45s、深检重试收紧为 1×60s，
     东财不通快速判死（~2 分钟）走降级；成功则完整拉取落库，分析侧 100% 用东财。
     """
     import time
     cfg = cfg or Config()
-    day = dt.date.today().strftime("%Y%m%d")
+    day = day or dt.date.today().strftime("%Y%m%d")
+    try:
+        asof = dt.datetime.strptime(day, "%Y%m%d").date()
+    except ValueError:
+        print(f"[pull] !! --day 格式错误：{day}（要 YYYYMMDD）", file=sys.stderr)
+        return 2
     t0 = time.time()
     print(f"[pull] 东财拉取任务开始（{day}）…")
 
@@ -106,6 +115,12 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         snap = _eastmoney_snapshot(cfg,
                                    retry_times=(1 if fast else None),
                                    retry_interval=(45 if fast else None))
+    except Push2RateLimitError as e:
+        print(f"[pull] !! 东财限流（IP 级反爬），已立刻停手不再重试：{e} "
+              f"今日数据仓库标记 failed，等外层冷却（5/30 分钟）后再试；"
+              f"分析任务将降级新浪+baostock。", file=sys.stderr)
+        _mark_failed_unless_success(cfg, day)
+        return 2
     except Exception as e:
         print(f"[pull] !! 东财快照 {cfg.pull_retry_times} 次重试后仍失败"
               f"（{type(e).__name__}: {e}）。今日数据仓库标记 failed，"
@@ -149,8 +164,8 @@ def pull(cfg: Config | None = None, *, fast: bool = False) -> int:
         print("[pull] !! 清洗后 0 只，标记 failed（分析侧降级）。", file=sys.stderr)
         _mark_failed_unless_success(cfg, day)
         return 2
-    beg = (dt.date.today() - dt.timedelta(days=cfg.kline_lookback_days)).strftime("%Y%m%d")
-    end = dt.date.today().strftime("%Y%m%d")
+    beg = (asof - dt.timedelta(days=cfg.kline_lookback_days)).strftime("%Y%m%d")
+    end = day
     # 一次抓 K 线同时拿收盘价(波动率/动量)与 20 日换手均值(流动性因子)——旧实现两次抓取
     # 让全市场请求数翻倍、两套 deadline 各自熔断，还会出现"波动率全覆盖但换手只一半"。
     kinfo: dict = {}

@@ -173,11 +173,15 @@ class Config:
         self.vol_days: int = _env("VOL_DAYS", 60)      # 波动率回看天数
         # 并发 8→10、熔断 240→360s（2026-12）：12-10 实测 K 线覆盖仅 72%，
         # 28% 的票 turnover20/ret_120 缺失 → 流动性硬约束与 12-1 动量静默失效。
-        self.vol_concurrency: int = _env("VOL_CONCURRENCY", 10)  # 并行抓取线程数
+        # 2026-12-25 东财 push2 限流改造：并发 10 → 4（配合 fetch._throttle 全局限速
+        # HTTP_MIN_INTERVAL=0.3s，全市场 3300 只 K 线约 17 分钟，比原来慢但不会触发封禁）。
+        self.vol_concurrency: int = _env("VOL_CONCURRENCY", 4)  # 并行抓取线程数
         # 全市场K线抓取整体熔断(秒)：东财 push2his 故障时单只超时×重试×全市场会卡数小时，
         # 到点即用已抓到的部分继续。K线部分覆盖时缺失股票的低波因子归 0（中性，不引入
         # 单日振幅噪声）；仅当 vol_map 全空才回退当日振幅代理（见 factors._raw_lowvol）。
-        self.vol_kline_deadline: int = _env("VOL_KLINE_DEADLINE", 360)
+        # 2026-12-27 全局限速闸 0.3s/请求后，3300 只 K 线要 ~17 分钟：360s 会在 ~1200 只
+        # 熔断（覆盖 36% < kline_required_min_cov 0.5 → 直接判降级），故放到 1500s。
+        self.vol_kline_deadline: int = _env("VOL_KLINE_DEADLINE", 1500)
         self.vol_annualize: float = _env("VOL_ANNUALIZE", 252.0)  # 年化因子
         # K 线回看自然日：ret_120(120 交易日) 需要 ≥121 根，A股 1 自然年≈244 交易日。
         # 200 自然日只有 ~135 根，余量仅 14 根——一只票停牌几天 ret_120 就算不出来，

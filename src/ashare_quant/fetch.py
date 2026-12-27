@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import random
+import re
 import sys
+import threading
 import time
 import datetime as dt
+from http.client import RemoteDisconnected
 from typing import Any
+from urllib.parse import urlsplit
 
 import pandas as pd
 import numpy as np
@@ -39,6 +44,71 @@ F10_URL = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+# ---- 东财 push2 系接口的 IP 级限流（2026-12-27 实测；akshare 2026-10-30 同款记录）----
+# push2 / push2his / push2delay / push2ex 及 N.push2 编号镜像：短时间请求略多就
+# 直接掐断 TCP（RemoteDisconnected / curl 000）。社区实测「翻页约 5 页即被封」，
+# 首次约 5 分钟恢复，反复触发后 40 分钟以上；**等待期间重试只会延长封禁**。
+# 因此三件事：① 识别到就抛 Push2RateLimitError，不重试、不换镜像；
+# ② 所有请求过全局限速闸（HTTP_MIN_INTERVAL，默认 0.3s 间隔）；
+# ③ 外层（nas_cron.sh）遇限流冷却 5 分钟 / 30 分钟后再试，别 45s 硬撞。
+PUSH2_HOST_RE = re.compile(r"^(?:\d+\.)?push2(?:his|ex|delay)?\.eastmoney\.com$")
+RATE_LIMIT_MSG = (
+    "东财 push2 行情接口限流（IP 级反爬：服务端直接断开连接）。等待期间重试只会延长封禁；"
+    "首次约 5 分钟恢复，反复触发后需 40 分钟以上。"
+)
+
+
+class Push2RateLimitError(RuntimeError):
+    """东财 push2 系接口把当前 IP 限流了（不是瞬时网络抖动，重试只会更糟）。"""
+
+
+def _host_of(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or ""
+    except Exception:
+        return ""
+
+
+def _closed_without_response(exc: BaseException) -> bool:
+    """异常链里是否有「服务端没响应就断连」：RemoteDisconnected / ConnectionResetError。"""
+    stack, seen = [exc], set()
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, (RemoteDisconnected, ConnectionResetError)):
+            return True
+        stack.extend(a for a in getattr(e, "args", ()) if isinstance(a, BaseException))
+        for x in (getattr(e, "__cause__", None), getattr(e, "__context__", None)):
+            if x is not None:
+                stack.append(x)
+    return False
+
+
+# 全局限速闸：任意两个外部请求之间至少间隔 HTTP_MIN_INTERVAL 秒（默认 0.3s≈3.3 req/s）。
+_LIMIT_LOCK = threading.Lock()
+_LIMIT_LAST = 0.0
+
+
+def _min_interval() -> float:
+    try:
+        return max(0.0, float(os.environ.get("HTTP_MIN_INTERVAL", "0.3")))
+    except ValueError:
+        return 0.3
+
+
+def _throttle() -> None:
+    global _LIMIT_LAST
+    gap = _min_interval()
+    if gap <= 0:
+        return
+    with _LIMIT_LOCK:
+        wait = _LIMIT_LAST + gap - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _LIMIT_LAST = time.time()
 
 # 字段 -> 友好列名
 FIELD_MAP = {
@@ -91,6 +161,7 @@ def _get_json(url: str, params: dict, retries: int = 4,
     last: Exception | None = None
     for i in range(attempts):
         base = candidates[i % len(candidates)]
+        _throttle()
         try:
             r = requests.get(base, params=params,
                              headers=headers or {"User-Agent": UA}, timeout=20)
@@ -106,6 +177,10 @@ def _get_json(url: str, params: dict, retries: int = 4,
             else:
                 wait = 1.0
         except requests.exceptions.RequestException as e:
+            # 东财 push2 系「服务端没响应就断连」= IP 被限流（不是瞬时抖动）：
+            # 立刻抛出、不重试不换镜像——重试只会延长封禁。
+            if PUSH2_HOST_RE.match(_host_of(base)) and _closed_without_response(e):
+                raise Push2RateLimitError(f"{RATE_LIMIT_MSG}（{_host_of(base)}）") from e
             last = e
             wait = min(1.5 * (i + 1), 6.0)
         if deadline is not None and time.time() - t0 > deadline:
@@ -117,19 +192,34 @@ def _get_json(url: str, params: dict, retries: int = 4,
     raise RuntimeError("unreachable")
 
 
-def fetch_snapshot(fs: str, fields: list[str]) -> pd.DataFrame:
-    """拉取全市场当日快照，返回已重命名的 DataFrame（未清洗）。"""
+def fetch_snapshot(fs: str, fields: list[str], page_size: int = 500,
+                   page_delay: float | None = None) -> pd.DataFrame:
+    """拉取全市场当日快照，返回已重命名的 DataFrame（未清洗）。
+
+    2026-12-27 东财 push2 限流改造（见 Push2RateLimitError）：
+      ① 页大小 100 → page_size（默认 500；服务端若把 pz 截断，按实际返回条数当页大小继续翻页）
+         ——翻页数 56 → ≤12，请求数直接降一个量级；
+      ② 翻页间隔 page_delay（默认 SNAPSHOT_PAGE_DELAY=1.0s，旧 0.3s）；
+      ③ 每页重试 8 次 × 10 镜像 → 3 次（限流会立刻抛、根本不进重试）。
+    """
     fld = ",".join(fields)
     rows: list[dict] = []
     page = 1
-    per_page = 100   # 东财 clist 每页最多返回 100 条，pz 再大也被截断
+    per_page = max(1, int(page_size))
+    if page_delay is None:
+        try:
+            page_delay = max(0.0, float(os.environ.get("SNAPSHOT_PAGE_DELAY", "1.0")))
+        except ValueError:
+            page_delay = 1.0
     total = None
     while True:
         try:
             payload = _get_json(CLIST_URL, {
                 "pn": page, "pz": per_page, "po": 1, "np": 1, "fltt": 2, "invt": 2,
                 "fid": "f3", "fs": fs, "fields": fld,
-            }, retries=8, alt_urls=CLIST_MIRRORS + [CLIST_URL_ALT], deadline=90)
+            }, retries=3, alt_urls=CLIST_MIRRORS + [CLIST_URL_ALT], deadline=90)
+        except Push2RateLimitError:
+            raise
         except Exception as e:
             raise RuntimeError(f"快照第 {page} 页抓取失败：{type(e).__name__}: {e}") from e
         data = payload.get("data")
@@ -140,10 +230,13 @@ def fetch_snapshot(fs: str, fields: list[str]) -> pd.DataFrame:
         if not diff:
             break
         rows.extend(diff)
+        if page == 1 and len(diff) < per_page and (total is None or total > len(diff)):
+            per_page = len(diff)   # 服务端把 pz 截断了（实测上限 100）
         if total is not None and len(rows) >= total:
             break
         page += 1
-        time.sleep(0.3)   # 东财对高频翻页会 502
+        if page_delay:
+            time.sleep(page_delay)
     # 完整性校验：拿到 total 却只收到一部分 = 中间丢页，宁可当失败重试，
     # 也不要把残缺快照当成功落库（那会污染当日因子表）。
     if total and len(rows) < total * 0.99:
@@ -562,16 +655,30 @@ def fetch_pool_kline_stats(codes: list[str], beg: str, end: str,
         fut = {ex.submit(fetch_kline, c, beg, end, None, call_deadline, 1): c for c in codes}
         remaining = (deadline - (time.time() - t0)) if deadline is not None else None
         n_fail = 0
+        n_rl = 0
         # 东财整片限封时每只票要耗满 call_deadline（8s）才判死：前 20 只全失败即可判
         # "源头被限封"，提前退出主循环（不然 2955 只白耗 360s 才熔断，挤占备用源预算）。
         abort_after = max(20, int(concurrency) * 2)
+        rl_abort = max(4, int(concurrency))
         for f in cf.as_completed(fut, timeout=remaining):
             c = fut[f]
             try:
-                rec = _parse(f.result() if not f.exception() else None)
+                ex_ = f.exception() if f.done() else None
+            except Exception:
+                ex_ = None
+            try:
+                rec = _parse(f.result() if ex_ is None else None)
             except Exception:
                 rec = None
             _add(c, rec, "eastmoney")
+            if isinstance(ex_, Push2RateLimitError):
+                # 限流不是抖动：别把剩余几千只挨个撞一遍（每只都要过限速闸），
+                # 直接停手交备用源。
+                n_rl += 1
+                if n_rl >= rl_abort:
+                    print(f"[kline] 东财 push2 限流（连续 {n_rl} 只）→ 停止主循环，"
+                          f"已覆盖 {len(out)}/{len(codes)}，转备用源…", flush=True)
+                    break
             if not rec:
                 n_fail += 1
             if not out and n_fail >= abort_after:

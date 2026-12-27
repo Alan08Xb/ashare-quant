@@ -792,7 +792,8 @@ def main() -> None:
     p = argparse.ArgumentParser(prog="ashare-quant", description="A股多因子选股")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run", help="完整运行")
-    sub.add_parser("pull", help="东财拉取任务(NAS 10:00)：抓东财落库 data/dailydb")
+    sp_pull = sub.add_parser("pull", help="东财拉取任务(NAS 10:00)：抓东财落库 data/dailydb")
+    sp_pull.add_argument("--day", default=None, help="指定落库日期 YYYYMMDD（默认今天；补历史日用）")
     sub.add_parser("top", help="只打印今日Top")
     sub.add_parser("history", help="列出历史天数")
     sub.add_parser("backtest", help="只跑自我检验")
@@ -808,7 +809,7 @@ def main() -> None:
     if args.cmd == "run":
         _run(print_top_only=False)
     elif args.cmd == "pull":
-        sys.exit(pull.pull(cfg))
+        sys.exit(pull.pull(cfg, day=getattr(args, "day", None)))
     elif args.cmd == "top":
         _run(print_top_only=True)
     elif args.cmd == "ai":
