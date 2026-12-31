@@ -110,7 +110,7 @@ def _snapshot_with_fallback(cfg: Config, day: str, fast: bool = False):
             except Exception as e:
                 print(f"      !! PIT 面板刷新失败（{type(e).__name__}: {e}），沿用旧库",
                       file=sys.stderr)
-            snap = fetch_snapshot_composite(cfg, day)
+            snap = fetch_snapshot_composite(cfg, day, fast=fast)
             if snap is not None and not snap.empty:
                 return snap, "eastmoney_mix", {
                     "src": "tencent+emdc",

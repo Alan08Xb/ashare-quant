@@ -250,7 +250,7 @@ def test_snapshot_with_fallback_prefers_composite(monkeypatch):
     cfg = Config()
     df = pd.DataFrame({"code": ["000001"], "price": [10.0]})
     monkeypatch.setattr(pull.pit, "refresh", lambda cfg: pd.DataFrame())
-    monkeypatch.setattr(pull, "fetch_snapshot_composite", lambda cfg, day: df)
+    monkeypatch.setattr(pull, "fetch_snapshot_composite", lambda cfg, day, **k: df)
     monkeypatch.setattr(pull, "_eastmoney_snapshot",
                         lambda *a, **k: pytest.fail("拼装源成功不该再打 clist"))
     monkeypatch.delenv("SNAPSHOT_SRC", raising=False)

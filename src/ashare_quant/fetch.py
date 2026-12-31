@@ -441,7 +441,8 @@ _EMDC_VAL_COLS = ("SECURITY_CODE,SECURITY_NAME_ABBR,BOARD_NAME,CLOSE_PRICE,TRADE
                   "TOTAL_MARKET_CAP,NOTLIMITED_MARKETCAP_A,FREE_SHARES_A,PE_TTM,PB_MRQ")
 
 
-def fetch_emdc_valuation(lookback: int = 12, deadline: float = 90.0) -> pd.DataFrame:
+def fetch_emdc_valuation(lookback: int = 12, deadline: float = 90.0,
+                         total_deadline: float = 300.0) -> pd.DataFrame:
     """东财 datacenter 全市场每日估值/行业表（RPT_VALUEANALYSIS_DET），取最近交易日。
 
     实测：按 TRADE_DATE 过滤 5585 行 / 12 页 × 500（2026-12-25）；BOARD_NAME 与 clist
@@ -450,7 +451,10 @@ def fetch_emdc_valuation(lookback: int = 12, deadline: float = 90.0) -> pd.DataF
     """
     from .flows import _dc_pages
     today = dt.date.today()
+    t0 = time.time()
     for off in range(max(1, int(lookback))):
+        if time.time() - t0 > total_deadline:     # 整表预算：datacenter 挂了别一天天磨
+            break
         day = today - dt.timedelta(days=off)
         ds = day.isoformat()
         try:
@@ -517,7 +521,8 @@ def _fundamentals_asof(cfg, day: str | None = None) -> pd.DataFrame:
     return out
 
 
-def fetch_snapshot_composite(cfg, day: str | None = None) -> pd.DataFrame:
+def fetch_snapshot_composite(cfg, day: str | None = None,
+                             fast: bool = False) -> pd.DataFrame:
     """不碰 push2 的全市场快照：腾讯实时行情 + datacenter 行业 + PIT 财务 + 上市日。
 
     返回列与 fetch_snapshot(clist) 一一对应（量纲一致）：
@@ -528,7 +533,9 @@ def fetch_snapshot_composite(cfg, day: str | None = None) -> pd.DataFrame:
       其它  ret_60/ret_ytd 置 NaN（pull 侧用 K 线收盘序列补 ret_60）、ipo_date
     额外附带 float_shares（流通股本，供新浪 K 线算换手用）——下游不认识会忽略。
     """
-    val = fetch_emdc_valuation()
+    val = fetch_emdc_valuation(lookback=(4 if fast else 12),
+                               deadline=(45.0 if fast else 90.0),
+                               total_deadline=(90.0 if fast else 300.0))
     if val.empty or len(val) < 1000:
         raise RuntimeError("datacenter 估值/行业表为空（RPT_VALUEANALYSIS_DET 拿不到）")
     v = pd.DataFrame({
