@@ -230,17 +230,62 @@ def test_call_falls_back_on_slow_timeout(monkeypatch):
 
 
 def test_call_falls_back_on_empty_content(monkeypatch):
-    """空 content / 只有思考内容（RuntimeError）：同模型重试无意义，直接切。"""
+    """空 content / 只有思考内容（RuntimeError）：同模型最多翻倍重试一次，还不成就切下一个模型。"""
     cfg = _mk_cfg()
     seen = []
 
     def fake_chat(c, payload, stream):
-        seen.append(payload["model"])
+        seen.append((payload["model"], payload["max_tokens"]))
         if payload["model"] == "modelA":
             raise RuntimeError("模型只返回了思考过程、正文未生成")
         return "ok from " + payload["model"]
 
     monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    assert ai._call(cfg, "p") == "ok from modelB"
+    # 主模型被「思考吃光」时同模型把 max_tokens 翻倍再试一次（12-31：省掉每天 2.5 分钟白等），
+    # 第二次仍失败才切备用。
+    assert seen[0] == ("modelA", cfg.ai_max_tokens)
+    assert seen[1] == ("modelA", min(ai._MAX_TOKENS_CAP, cfg.ai_max_tokens * 2))
+    assert seen[2] == ("modelB", cfg.ai_max_tokens)
+
+
+def test_call_retry_same_model_doubles_max_tokens_and_succeeds(monkeypatch):
+    """finish_reason=length 把正文吃光：预算翻倍后同模型就出结果，不再必须走备用模型。"""
+    cfg = _mk_cfg()
+    cfg.ai_max_tokens = 16384
+    seen = []
+
+    def fake_chat(c, payload, stream):
+        seen.append((payload["model"], payload["max_tokens"]))
+        if payload["model"] == "modelA" and payload["max_tokens"] < 32768:
+            raise RuntimeError("模型只返回了思考过程、正文未生成（finish_reason=length，max_tokens=16384）")
+        return "ok from " + payload["model"]
+
+    monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    assert ai._call(cfg, "p") == "ok from modelA"
+    assert seen == [("modelA", 16384), ("modelA", 32768)]
+
+
+def test_call_no_double_retry_when_time_budget_short(monkeypatch):
+    """首轮耗时就快到超时上限：不再同模型翻倍（大概率再超时），直接切备用。"""
+    cfg = _mk_cfg()
+    cfg.ai_timeout = 5
+    seen = []
+    clock = {"t": 0.0}
+
+    def fake_chat(c, payload, stream):
+        seen.append(payload["model"])
+        if payload["model"] == "modelA":
+            clock["t"] += 3.0        # 首轮花 3s，×2 = 6s > 5s 预算
+            raise RuntimeError("模型只返回了思考过程、正文未生成（finish_reason=length）")
+        return "ok from " + payload["model"]
+
+    def fake_time():
+        clock["t"] += 0.001
+        return clock["t"]
+
+    monkeypatch.setattr(ai, "_chat_once", fake_chat)
+    monkeypatch.setattr(ai.time, "time", fake_time)
     assert ai._call(cfg, "p") == "ok from modelB"
     assert seen == ["modelA", "modelB"]
 

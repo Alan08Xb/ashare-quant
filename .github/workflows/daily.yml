@@ -52,12 +52,15 @@ jobs:
           # 写在 Secrets 里（AI_FALLBACK_MODELS），同 AI_MODEL 一样不放明文。
           AI_FALLBACK_MODELS: ${{ secrets.AI_FALLBACK_MODELS }}
           # NVIDIA 平台托管第三方模型（minimax 等）排队/生成慢，默认 90s 会 Read timed out
-          AI_TIMEOUT: '300'
+          # 420 = 给 32768 输出预算的推理模型留时间（12-31 实测 ~110 tok/s，16k 思考要 ~145s）
+          AI_TIMEOUT: '420'
           # 流式请求：默认关（当前 NVIDIA 模型流式输出 JSON 不完整，实测 12-11）；
           # 需开启时改 AI_STREAM=1（chunk 到达即续期，长生成不被整段超时）。
           AI_STREAM: '0'
-          # 推理/长思考模型输出预算：终审 prompt 最长，8192 会被思考吃光导致 content 为空
-          AI_MAX_TOKENS: '16384'
+          # 推理/长思考模型输出预算：12-30/12-31 实测 16384 被思考吃光
+          # （finish_reason=length，content 为空或 JSON 截断），主模型每次都得切备用。
+          # 默认 32768；ai.py 在同模型再被吃光时还会翻倍到 65536 重试一次。
+          AI_MAX_TOKENS: '32768'
         run: |
           # 东财高峰会突发 502，抓全市场快照可能失败。这里整体重试：
           # 失败后等 90 秒再跑（风暴通常一两分钟就过），最多 3 次。
@@ -87,13 +90,27 @@ jobs:
           fi
           git commit -m "每日选股网页报告 $(date -u +%F)"
           # NAS 拉取任务可能同时段推 data/dailydb，push 被拒时先合并远端再重推（最多 3 轮）。
+          # 坑（12-31）：本 job 的「保险重拉」会在工作区留下未跟踪的 data/dailydb/<day>/*，
+          # `git pull --rebase --autostash` 不收未跟踪文件 → 报 "untracked working tree files
+          # would be overwritten" 直接退出；旧写法把它 >/dev/null 2>&1 吞掉，三轮全败
+          # （run 52887500831）。所以同步前先清掉这两个运行产物目录（data/history 只在本地
+          # 积累、不提交；reports/ 不能清，下一步飞书要读它），并让 pull 的错误打出来。
           # -X theirs：冲突文件（前一天的 docs/）保留本次刚生成的版本。
           for i in 1 2 3; do
             if git push; then
               echo "推送成功"; exit 0
             fi
             echo "第 $i 次推送失败，先同步远端再重试..."
-            git pull --rebase -X theirs --autostash >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
+            git checkout -- . 2>/dev/null || true
+            git clean -fdq data/dailydb data/history 2>/dev/null || true
+            if ! git pull --rebase -X theirs --autostash; then
+              echo "git pull --rebase 失败，改为显式 fetch + rebase"
+              git rebase --abort 2>/dev/null || true
+              git fetch origin main
+              git checkout -- . 2>/dev/null || true
+              git clean -fdq data/dailydb data/history 2>/dev/null || true
+              git rebase -X theirs origin/main || { echo "rebase 失败，放弃本轮"; git rebase --abort 2>/dev/null || true; }
+            fi
             sleep 15
           done
           exit 1

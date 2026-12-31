@@ -150,83 +150,94 @@ def _fmt_deep(d: dict) -> dict:
 
 
 def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
-               ai_text: str = "", page_url: str = "", n: int = 30) -> list:
-    """构造飞书卡片 elements 列表。"""
+               ai_text: str = "", page_url: str = "", n: int = 30,
+               *, header: bool = True, sel_table: bool = True,
+               deep_table: bool = True, footer: bool = True) -> list:
+    """构造飞书卡片 elements 列表。
+
+    header/sel_table/deep_table/footer 四个开关用于「超 30KB 时拆卡」：
+    选股卡 = header+sel_table+footer，深检卡 = deep_table+footer（见 plan_selection_cards）。
+    """
     bt = backtest or {}
+    elements: list = []
 
     # ---- 顶部：股票池 + 权重 + 自我检验摘要 + 健康度闸门 ----
-    lines = [f"**股票池**：{universe_line(meta)}",
-             f"**因子权重**（目标方差占比）：{weights_label(meta)}"]
-    if meta.get("degraded"):
-        lines.append("⚠️ **今日东财接口异常，数据已降级**（新浪源）：行业/动量等字段缺失，"
-                     "综合分不具可比性，深度校验可能缺失。仅供参考。")
-    if bt.get("ok"):
-        status, reason = health_label(bt)
-        if status == "fail":
-            lines.append(f"🚨 **因子方向存疑**：{reason}")
-        elif status == "warn":
-            lines.append(f"⚠️ **因子在拖后腿**：{reason}")
-        elif status == "review":
-            lines.append(f"ℹ️ {reason}")
-        cmp_txt = "／".join(f"{k} {v:+.2%}" for k, v in (bt.get("cmp_excess") or {}).items()
-                            if isinstance(v, (int, float)) and v == v)
-        lines.append(
-            f"**自我检验**：多头超额 {_num(bt.get('excess_mean'), '{:+.2%}')} "
-            f"(vs {bt.get('benchmark_label') or '指数'}) · RankIC {_num(bt.get('ic_mean'), '{:+.3f}')} · "
-            f"ICIR(非重叠) {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('icir_nonoverlap'), '{:+.2f}')} · 多头占优 "
-            f"{_num(bt.get('hit_rate'), '{:.0%}')} · 换手 {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('turnover'), '{:.0%}')}"
-            + (f" · 对照 {cmp_txt}" if cmp_txt else ""))
-    elif bt.get("days"):
-        lines.append(f"**自我检验**：历史快照 {int(bt['days'])} 个交易日，继续积累中…")
-    # 成本口径 + 样本外台账：各一行（30KB 卡片上限，只放结论不放明细）
-    c = bt.get("cost") or {}
-    if c and isinstance(c.get("rt_bp"), (int, float)) and c["rt_bp"] == c["rt_bp"]:
-        cap = c.get("capacity_10adv")
-        cap_s = f" · 容量 {cap / 1e8:.2f}亿" if isinstance(cap, (int, float)) and cap == cap else ""
-        lines.append(f"**成本**：往返 {c['rt_bp']:.1f}bp（资金 {c.get('aum', 0) / 1e4:.0f}万 · "
-                     f"费用 {c.get('fee_rt_bp', float('nan')):.1f} + 冲击 "
-                     f"{c.get('impact_rt_bp', float('nan')):.1f}）{cap_s}")
-    ps = meta.get("paper") or {}
-    if ps:
-        if ps.get("ok"):
-            t = ps.get("excess_t")
-            t_s = f"{float(t):+.2f}" if isinstance(t, (int, float)) and t == t else "—"
-            lines.append(f"**样本外台账**：{ps.get('settled_days')} 批已结算 · 平均超额 "
-                         f"{_num(ps.get('excess_mean'), '{:+.2%}')} · 胜率 "
-                         f"{_num(ps.get('excess_hit'), '{:.0%}')} · t={t_s}")
-        elif ps.get("recorded_days"):
-            lines.append(f"**样本外台账**：已入账 {int(ps['recorded_days'])} 批，"
-                         f"满 {int(ps.get('horizon') or 0)} 个交易日后结算"
-                         f"（下一结算日 {ps.get('next_settle') or '—'}）")
-    elements = [{"tag": "markdown", "content": "\n".join(lines)}]
+    lines: list[str] = []
+    if header:
+        lines = [f"**股票池**：{universe_line(meta)}",
+                 f"**因子权重**（目标方差占比）：{weights_label(meta)}"]
+        if meta.get("degraded"):
+            lines.append("⚠️ **今日东财接口异常，数据已降级**（新浪源）：行业/动量等字段缺失，"
+                         "综合分不具可比性，深度校验可能缺失。仅供参考。")
+        if bt.get("ok"):
+            status, reason = health_label(bt)
+            if status == "fail":
+                lines.append(f"🚨 **因子方向存疑**：{reason}")
+            elif status == "warn":
+                lines.append(f"⚠️ **因子在拖后腿**：{reason}")
+            elif status == "review":
+                lines.append(f"ℹ️ {reason}")
+            cmp_txt = "／".join(f"{k} {v:+.2%}" for k, v in (bt.get("cmp_excess") or {}).items()
+                                if isinstance(v, (int, float)) and v == v)
+            lines.append(
+                f"**自我检验**：多头超额 {_num(bt.get('excess_mean'), '{:+.2%}')} "
+                f"(vs {bt.get('benchmark_label') or '指数'}) · RankIC {_num(bt.get('ic_mean'), '{:+.3f}')} · "
+                f"ICIR(非重叠) {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('icir_nonoverlap'), '{:+.2f}')} · 多头占优 "
+                f"{_num(bt.get('hit_rate'), '{:.0%}')} · 换手 {_num((bt.get('horizons') or {}).get(str(bt.get('main_horizon')), {}).get('turnover'), '{:.0%}')}"
+                + (f" · 对照 {cmp_txt}" if cmp_txt else ""))
+        elif bt.get("days"):
+            lines.append(f"**自我检验**：历史快照 {int(bt['days'])} 个交易日，继续积累中…")
+        # 成本口径 + 样本外台账：各一行（30KB 卡片上限，只放结论不放明细）
+        c = bt.get("cost") or {}
+        if c and isinstance(c.get("rt_bp"), (int, float)) and c["rt_bp"] == c["rt_bp"]:
+            cap = c.get("capacity_10adv")
+            cap_s = f" · 容量 {cap / 1e8:.2f}亿" if isinstance(cap, (int, float)) and cap == cap else ""
+            lines.append(f"**成本**：往返 {c['rt_bp']:.1f}bp（资金 {c.get('aum', 0) / 1e4:.0f}万 · "
+                         f"费用 {c.get('fee_rt_bp', float('nan')):.1f} + 冲击 "
+                         f"{c.get('impact_rt_bp', float('nan')):.1f}）{cap_s}")
+        ps = meta.get("paper") or {}
+        if ps:
+            if ps.get("ok"):
+                t = ps.get("excess_t")
+                t_s = f"{float(t):+.2f}" if isinstance(t, (int, float)) and t == t else "—"
+                lines.append(f"**样本外台账**：{ps.get('settled_days')} 批已结算 · 平均超额 "
+                             f"{_num(ps.get('excess_mean'), '{:+.2%}')} · 胜率 "
+                             f"{_num(ps.get('excess_hit'), '{:.0%}')} · t={t_s}")
+            elif ps.get("recorded_days"):
+                lines.append(f"**样本外台账**：已入账 {int(ps['recorded_days'])} 批，"
+                             f"满 {int(ps.get('horizon') or 0)} 个交易日后结算"
+                             f"（下一结算日 {ps.get('next_settle') or '—'}）")
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
 
     # ---- 选股结果表 ----
-    sel_rows = [{k: _fmt_sel(t, k) for k in _SEL_KEYS} for t in top[:n]]
-    elements.append({
-        "tag": "table",
-        "page_size": 10,
-        "row_height": "low",
-        "columns": _SEL_COLUMNS,
-        "rows": sel_rows,
-    })
-
-    # ---- 深度校验表 ----
-    deep_map = {str(d.get("code")): d for d in deep if d} if deep else {}
-    deep_rows = []
-    for t in top[:n]:
-        d = deep_map.get(str(t.get("code")))
-        if d:
-            deep_rows.append(_fmt_deep(d))
-    if deep_rows:
-        elements.append({"tag": "markdown",
-                         "content": "**深度校验（买入 / 止损 / 筹码 / 建议 / 信号）**"})
+    if sel_table:
+        sel_rows = [{k: _fmt_sel(t, k) for k in _SEL_KEYS} for t in top[:n]]
         elements.append({
             "tag": "table",
             "page_size": 10,
             "row_height": "low",
-            "columns": _DEEP_COLUMNS,
-            "rows": deep_rows,
+            "columns": _SEL_COLUMNS,
+            "rows": sel_rows,
         })
+
+    # ---- 深度校验表 ----
+    if deep_table:
+        deep_map = {str(d.get("code")): d for d in deep if d} if deep else {}
+        deep_rows = []
+        for t in top[:n]:
+            d = deep_map.get(str(t.get("code")))
+            if d:
+                deep_rows.append(_fmt_deep(d))
+        if deep_rows:
+            elements.append({"tag": "markdown",
+                             "content": "**深度校验（买入 / 止损 / 筹码 / 建议 / 信号）**"})
+            elements.append({
+                "tag": "table",
+                "page_size": 10,
+                "row_height": "low",
+                "columns": _DEEP_COLUMNS,
+                "rows": deep_rows,
+            })
 
     # ---- AI 解读（自由文本，markdown 即可） ----
     if ai_text:
@@ -234,11 +245,35 @@ def build_card(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
                          "content": f"**AI 解读**\n{ai_text.strip()}"})
 
     # ---- 底部：报告链接 + 免责 ----
-    if page_url:
-        elements.append({"tag": "markdown", "content": f"📄 完整网页报告：{page_url}"})
-    elements.append({"tag": "note", "elements": [{"tag": "plain_text",
-                    "content": "数据来自东方财富公开接口，仅供研究参考，不构成投资建议。"}]})
+    if footer:
+        if page_url:
+            elements.append({"tag": "markdown", "content": f"📄 完整网页报告：{page_url}"})
+        elements.append({"tag": "note", "elements": [{"tag": "plain_text",
+                        "content": "数据来自东方财富公开接口，仅供研究参考，不构成投资建议。"}]})
     return elements
+
+
+def plan_selection_cards(top: list[dict], meta: dict, backtest: dict, deep: list[dict],
+                         page_url: str, n: int,
+                         title: str = "A股多因子选股 · 每日推送") -> list[tuple[str, list]]:
+    """选股卡计划（飞书 30KB/张）：能塞进一张就一张；塞不进保行数拆卡。
+
+    12-31 起 50 行「选股表+深检表」整包约 32KB > 30KB，旧逻辑只能把行数减半
+    （缩成 25 行）发出去。现在先试拆成「选股卡（头部+选股表+页脚）+ 深检卡（深检表+页脚）」，
+    两张都不超限就按两张发（50 行都在）；拆完仍超/没有深检表才回退单卡，由调用方减行。
+    """
+    els = build_card(top, meta, backtest, deep, "", page_url, n)
+    if payload_bytes(build_payload(els, title)) <= CARD_MAX_BYTES:
+        return [(title, els)]
+    if deep:
+        sel_els = build_card(top, meta, backtest, [], "", page_url, n, deep_table=False)
+        deep_els = build_card(top, meta, backtest, deep, "", page_url, n,
+                              header=False, sel_table=False)
+        deep_title = f"{title} · 深度校验"
+        if (payload_bytes(build_payload(sel_els, title)) <= CARD_MAX_BYTES
+                and payload_bytes(build_payload(deep_els, deep_title)) <= CARD_MAX_BYTES):
+            return [(title, sel_els), (deep_title, deep_els)]
+    return [(title, els)]
 
 
 # 飞书自定义机器人卡片（v1 interactive 格式）实测整包上限 ≈30KB，
@@ -430,16 +465,29 @@ def push_latest(cfg: Config) -> int:
 
     bt = data.get("backtest", {})
 
-    # 卡片 1：选股榜 + 深检明细 + 报告链接。飞书超限(11246)时行数减半重发。
+    # 卡片 1（可能拆 2 张）：选股榜 + 深检明细 + 报告链接。
+    # plan_selection_cards：整包 ≤30KB 发一张；超了先拆「选股卡 + 深检卡」保 50 行；
+    # 拆完还超（或无深检/无表可拆）才按旧逻辑把行数减半（25 → 10）重发。
+    # 飞书返回 11246 也按减半处理（本地已按 30KB 预算预检，正常走不到）。
+    title = "A股多因子选股 · 每日推送"
     rows = n
+    rc = 0
     while True:
-        els = build_card(top, meta, bt, deep, "", page_url, rows)
-        ok, data_rc = _post_card(webhook, "A股多因子选股 · 每日推送", els)
-        if ok:
-            rc = 0
-            break
-        rc = 1
-        if data_rc.get("code") == 11246 and rows > 10:
+        cards = plan_selection_cards(top, meta, bt, deep, page_url, rows, title)
+        failed = None
+        sent = 0
+        rc = 0
+        for i, (t, els) in enumerate(cards):
+            if i:
+                time.sleep(CARD_GAP_SECONDS)
+            ok, data_rc = _post_card(webhook, t, els)
+            if not ok:
+                rc = 1
+                failed = data_rc
+                break
+            sent += 1
+        # 第一张就没发出去且是超限 → 减行重发（已经发出去第一张再减行会让群里出现重复卡）
+        if failed is not None and failed.get("code") == 11246 and sent == 0 and rows > 10:
             rows = max(10, rows // 2)
             print(f"[feishu] 选股卡超限，减到 {rows} 行重发", file=sys.stderr)
             continue

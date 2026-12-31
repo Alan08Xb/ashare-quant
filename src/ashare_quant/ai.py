@@ -469,6 +469,10 @@ def _ai_models(cfg: Config) -> list[str]:
     return out
 
 
+# 思考吃光 max_tokens 时同模型翻倍重试的上限（不再往上加，超时风险交给 ai_timeout 判断）。
+_MAX_TOKENS_CAP = 65536
+
+
 def _call(cfg: Config, prompt: str, start: int = 0) -> str:
     """调用模型。主模型失败（超时/4xx/5xx/空内容）→ 按 AI_FALLBACK_MODELS 顺序兜底。
 
@@ -480,12 +484,14 @@ def _call(cfg: Config, prompt: str, start: int = 0) -> str:
         raise RuntimeError("未配置 AI_MODEL")
     start = max(0, min(int(start), len(models) - 1))
     last: Exception | None = None
+    timeout_s = float(getattr(cfg, "ai_timeout", 90) or 90)
     for idx in range(start, len(models)):
         model = models[idx]
+        mt = int(cfg.ai_max_tokens or 8192)
         payload = {"model": model,
                    "messages": [{"role": "system", "content": _SYSTEM},
                                 {"role": "user", "content": prompt}],
-                   "temperature": cfg.ai_temperature, "max_tokens": cfg.ai_max_tokens}
+                   "temperature": cfg.ai_temperature, "max_tokens": mt}
         last = None
         for attempt in range(2):
             t0 = time.time()
@@ -506,7 +512,18 @@ def _call(cfg: Config, prompt: str, start: int = 0) -> str:
                         and e.response.status_code < 500:
                     break
                 if isinstance(e, RuntimeError):
-                    break   # 空 content / 只有思考过程：同模型重试无意义
+                    # 「只返回了思考过程」= 思考把 max_tokens 吃光（finish_reason=length）：
+                    # 按 1.5~2 倍输出预算（本单用 double）同模型再试一次（12-31 起主模型
+                    # 每天 16384 被吃光 → 此前直接切备用，等于每次白等 2.5 分钟）；
+                    # 只在时间预算够（首轮耗时×2 未超 ai_timeout）时才试，否则直接切备用。
+                    if ("只返回了思考过程" in str(e) and attempt == 0
+                            and mt < _MAX_TOKENS_CAP and elapsed * 2 < timeout_s):
+                        mt = min(_MAX_TOKENS_CAP, mt * 2)
+                        payload["max_tokens"] = mt
+                        print(f"[ai] {model} 思考把 max_tokens 吃光，同模型把预算翻倍到 {mt} 再试",
+                              file=sys.stderr)
+                        continue
+                    break   # 空 content：同模型重试无意义
                 print(f"[ai] 网络异常（第{attempt + 1}次重试，已等{elapsed:.0f}s）：{e}",
                       file=sys.stderr)
                 time.sleep(2)

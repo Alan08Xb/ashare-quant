@@ -37,13 +37,19 @@ if [ "$DISPATCH_ONLY" -eq 1 ] || [ "$PUSH_ONLY" -eq 1 ]; then
   PULL_RC=0
 else
   # 1) 同步代码
-  git "${GIT_HTTP[@]}" pull --rebase --autostash >/dev/null 2>&1 || true
+  # pull 失败必须打出来：12-31 10:00 那次 cron 挂着旧代码连撞 3 次 push2 限流，重试时
+  # 这里把 stderr 吞了（|| true），日志里查不出到底拉没拉到新代码。失败照样继续（用本地代码），
+  # 但至少让日志能看出这一轮跑的是哪个 commit。
+  if ! PULL_OUT=$(git "${GIT_HTTP[@]}" pull --rebase --autostash 2>&1); then
+    echo "[nas_pull] !! git pull 失败（继续用本地代码）：$(printf '%s' "$PULL_OUT" | tail -3 | tr '\n' ' ')"
+  fi
   # 冲突时 git 会把仓库留在 rebase/detached HEAD 状态，之后每天都会「提交成功、push 失败」。
   # 数据仓库冲突没有保留价值（当天会重抓），直接放弃这次 rebase。
   if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
     echo "[nas_pull] !! pull 冲突，放弃本次 rebase，继续用本地分支"
     git rebase --abort >/dev/null 2>&1 || true
   fi
+  echo "[nas_pull] 代码版本 $(git rev-parse --short HEAD)（$(git log -1 --format=%cd --date=format:'%m-%d %H:%M')）"
 
   # 2) 东财拉取落库（429/5xx 内部按 PULL_RETRY_INTERVAL×PULL_RETRY_TIMES 重试）
   echo "[nas_pull] 运行东财拉取任务..."

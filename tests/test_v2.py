@@ -121,6 +121,48 @@ def test_feishu_card_has_ma20_and_main_cost_columns():
     assert row["buy"] == "1480.00" and row["stop"] == "1406.00"
 
 
+def test_feishu_selection_cards_split_keeps_50_rows():
+    """50 行「选股表+深检表」整包 32KB 超飞书 30KB：拆成选股卡+深检卡保 50 行，不再缩成 25 行。"""
+    from ashare_quant.feishu import (CARD_MAX_BYTES, _DEEP_KEYS, _SEL_KEYS,
+                                     build_card, build_payload, payload_bytes,
+                                     plan_selection_cards)
+
+    top = [{"rank": i + 1, "code": "%06d" % (600000 + i), "name": "测试股份%02d" % i,
+            "industry": "电子", "price": 12.34, "pct": 1.23, "limit_up": 0, "heat": 1.2,
+            "ret_60": 5.6, "roe": 12.3, "np_yoy": 34.5, "gross_margin": 28.9, "pe": 22.1,
+            "pb": 2.4, "floatcap": 12300000000.0, "turnover": 3.21,
+            "score_adj_pct": 77.0, "score_pct": 66.0} for i in range(50)]
+    deep = [{"code": "%06d" % (600000 + i), "name": "测试股份%02d" % i, "buy": 12.1,
+             "stop": 11.5, "ma20": 12.0, "main_cost": 11.8, "chip_adj": 0.45,
+             "rec": "优选·可分批观察", "badges": "多头排列、放量突破、回踩20日线、主力增仓"}
+            for i in range(50)]
+    meta = {"universe": "全市场"}
+    url = "https://example.com/r/"
+
+    # 前提：单卡 50 行确实放不下（否则这个测试测不到拆卡路径）
+    assert payload_bytes(build_payload(
+        build_card(top, meta, {}, deep, "", url, 50))) > CARD_MAX_BYTES
+
+    cards = plan_selection_cards(top, meta, {}, deep, url, 50)
+    assert len(cards) == 2
+    for t, els in cards:
+        assert payload_bytes(build_payload(els, t)) <= CARD_MAX_BYTES
+    assert [t for t, _ in cards] == ["A股多因子选股 · 每日推送", "A股多因子选股 · 每日推送 · 深度校验"]
+    sel_tables = [e for e in cards[0][1] if e.get("tag") == "table"]
+    deep_tables = [e for e in cards[1][1] if e.get("tag") == "table"]
+    assert len(sel_tables) == 1 and [c["name"] for c in sel_tables[0]["columns"]] == _SEL_KEYS
+    assert len(deep_tables) == 1 and [c["name"] for c in deep_tables[0]["columns"]] == _DEEP_KEYS
+    assert len(sel_tables[0]["rows"]) == 50 and len(deep_tables[0]["rows"]) == 50
+    # 选股卡带头部信息（股票池/权重），深检卡不重复头部
+    assert "股票池" in cards[0][1][0]["content"] and cards[1][1][0]["tag"] == "markdown"
+    assert "股票池" not in cards[1][1][0]["content"]
+
+    # 行数少到单卡能装下时不拆
+    assert len(plan_selection_cards(top, meta, {}, deep, url, 10)) == 1
+    # 没有深检表可拆时回退单卡（交给调用方减行）
+    assert len(plan_selection_cards(top, meta, {}, [], url, 50)) == 1
+
+
 def test_report_code_keeps_leading_zeros():
     """代码绝不做数值化：000498 在 markdown/HTML 里必须显示为 000498，不能变成 498。"""
     from ashare_quant.report import _fmt_series, render_markdown, render_html
