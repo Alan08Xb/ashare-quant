@@ -58,7 +58,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     # 动量/低波因子实质熄火）。当日已落库的东财快照即使旧几小时，也远好于降级结果。
     m_day = dailydb.load_manifest(cfg, day)
     if m_day and m_day.get("status") == "success" \
-            and str(m_day.get("source", "")).startswith("eastmoney"):
+            and dailydb.is_full_source(m_day.get("source")):
         print(f"[run] 当日库更新于 {m_day.get('updated_at')}（非新鲜窗口），"
               f"直接复用当日东财快照，不在云端重拉（东财对机房 IP 不友好）…",
               file=sys.stderr)
@@ -106,7 +106,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     # 东财故障日(新浪源)读回补全，让 quality 因子与 industry_bonus 在降级路径照样
     # 生效，避免退化成"低 PB 银行/高速刷屏"。static 为空=东财不通且静态库也冷启动。
     static: dict = {}
-    if source == "eastmoney":
+    if dailydb.is_full_source(source):
         try:
             if save_static(snap, cfg):
                 print(f"      已更新静态基本面库（{dt.date.today().isoformat()}）",
@@ -198,7 +198,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     # 硬刷会白耗 7 分钟（最后仍是空），所以 source=sina 时直接用旧缓存/回退。
     from . import benchmark
     from . import pit as pit_mod
-    if source == "eastmoney":
+    if dailydb.is_full_source(source):
         for _name, _fn in (("PIT 财务面板", lambda: pit_mod.refresh(cfg)),
                            ("基准指数", lambda: benchmark.refresh(cfg))):
             try:
@@ -370,7 +370,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
     prov: dict = {}
     try:
         prov = provenance.provenance_block(cfg, first_pass, top)
-        if source == "eastmoney" and not deep_deg:
+        if dailydb.is_full_source(source) and not deep_deg:
             n_set = paper.settle(cfg, day)
             paper.record_day(cfg, day, top, wfp=wfp,
                              code_sha=(prov.get("env") or {}).get("code_sha", ""),
@@ -408,7 +408,7 @@ def _run(print_top_only: bool = False) -> pd.DataFrame:
         "wfp": wfp,
         "pit": (bt or {}).get("pit"),
         # 数据降级提示：东财接口故障时 source=sina 且关键字段缺失，分数不具可比性
-        "degraded": bool(source != "eastmoney" or deep_deg),
+        "degraded": bool(not dailydb.is_full_source(source) or deep_deg),
     }
     # 标定纪律 + 数据完整度（与 pull 主链路同口径，报告头可读）
     try:

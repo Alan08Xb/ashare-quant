@@ -24,7 +24,7 @@ import time
 import pandas as pd
 
 from .config import Config
-from .fetch import KLINE_MIRRORS, KLINE_URL, _get_json
+from .fetch import KLINE_MIRRORS, KLINE_URL, _get_json, fetch_kline_tencent_new
 
 INDEX_FILE = "index_hist.csv"
 
@@ -58,7 +58,23 @@ def benchmark_label(cfg: Config | None = None, key: str | None = None) -> str:
 
 
 def fetch_index_close(code: str, beg: str, end: str) -> pd.Series:
-    """单只指数日收盘（价格指数，不复权）。返回 index=日期 的 close。"""
+    """单只指数日收盘（价格指数，不复权）。返回 index=日期 的 close。
+
+    2026-12-28：腾讯优先（sh000905 等，与东财 index_hist 398 天对账 99.3~99.7% 完全一致），
+    东财 push2his 降为兜底（NAS 出口被 push2 限流）。
+    """
+    try:
+        k = fetch_kline_tencent_new(code, beg, end, bars=600,
+                                    sym="sh" + str(code).zfill(6))
+        if k is not None and not k.empty:
+            s = pd.Series(pd.to_numeric(k["close"], errors="coerce").values,
+                          index=pd.to_datetime(k["date"], errors="coerce"))
+            s = s[s.index.notna()].sort_index()
+            if not s.empty:
+                return s
+    except Exception as e:
+        print(f"      腾讯基准 {code} 失败（{type(e).__name__}: {e}），回退东财",
+              file=sys.stderr)
     data = _get_json(KLINE_URL, {
         "secid": f"1.{code}", "klt": 101, "fqt": 0, "beg": beg, "end": end,
         "fields1": "f1,f2,f3,f4,f5,f6", "fields2": "f51,f53",
@@ -100,6 +116,11 @@ def refresh(cfg: Config, days: int = 500, force: bool = False) -> pd.DataFrame:
     except Exception:
         pass
     end = dt.date.today()
+    # 只落「已收盘」的日线：盘中 10:00 的 refresh 会拿到当日未收盘 bar，若当天之后没再
+    # 刷新（拉取失败日）就会永久留下一个盘中假收盘（实测 index_hist 20261223 中证500
+    # 存 6467.42，实际收盘 6376.70）。所以 date < 今天(北京) 才入库，历史里的当日行也剔掉。
+    today_bj = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    cutoff = today_bj.strftime("%Y%m%d")
     beg = end - dt.timedelta(days=days)
     codes = sorted({c for _, comps in BENCHMARKS.values() for c, _ in comps})
     rows = []
@@ -113,7 +134,7 @@ def refresh(cfg: Config, days: int = 500, force: bool = False) -> pd.DataFrame:
             print(f"      !! 基准 {code} 返回空（代码/接口变更？）", file=sys.stderr)
             continue
         rows += [{"date": d.strftime("%Y%m%d"), "code": code, "close": float(v)}
-                 for d, v in s.items()]
+                 for d, v in s.items() if d.date() < today_bj]
     if not rows:
         print("      !! 基准指数刷新失败，沿用旧库", file=sys.stderr)
         return load_closes(cfg)
@@ -121,6 +142,7 @@ def refresh(cfg: Config, days: int = 500, force: bool = False) -> pd.DataFrame:
     old_path = p
     try:
         old = pd.read_csv(old_path, dtype={"date": str, "code": str})
+        old = old[old["date"].astype(str) < cutoff]     # 剔掉可能残留的当日盘中行
         new = pd.concat([old, new], ignore_index=True)
     except Exception:
         pass

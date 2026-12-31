@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import sys
 
 import pandas as pd
@@ -23,7 +24,8 @@ from .backtest import run_backtest
 from .config import Config
 from .factors import (add_momentum_columns, annualized_vol, attribution_block,
                       compute_factors, weight_fingerprint)
-from .fetch import Push2RateLimitError, fetch_pool_kline_stats, fetch_snapshot
+from .fetch import (Push2RateLimitError, fetch_pool_kline_stats, fetch_snapshot,
+                    fetch_snapshot_composite)
 from . import history
 from . import staticdb
 from . import benchmark
@@ -90,6 +92,54 @@ def _eastmoney_snapshot(cfg: Config, retry_times: int | None = None,
     raise RuntimeError("unreachable")
 
 
+def _snapshot_with_fallback(cfg: Config, day: str, fast: bool = False):
+    """当日全市场快照：主源 = 腾讯行情 + 东财 datacenter 拼装（0 次 push2）；失败回退东财 clist。
+
+    2026-12-28 起 NAS 家宽出口被东财 push2 IP 级限流（clist 一页都拿不到），拼装源
+    全程不碰 push2。SNAPSHOT_SRC=eastmoney 可强制回旧 clist 路径（对比/回滚用）。
+    返回 (snap, source, info)：source=eastmoney_mix（拼装，字段齐全）或 eastmoney（clist）。
+    异常原样上抛，由 pull() 判失败并 mark failed。
+    """
+    import os
+    prefer = (os.environ.get("SNAPSHOT_SRC") or getattr(cfg, "snapshot_src", "tencent")
+              or "tencent").strip().lower()
+    if prefer != "eastmoney":
+        try:
+            try:
+                pit.refresh(cfg)      # 拼装快照的财务列来自 PIT 面板：先刷（20h 缓存，通常秒回）
+            except Exception as e:
+                print(f"      !! PIT 面板刷新失败（{type(e).__name__}: {e}），沿用旧库",
+                      file=sys.stderr)
+            snap = fetch_snapshot_composite(cfg, day)
+            if snap is not None and not snap.empty:
+                return snap, "eastmoney_mix", {
+                    "src": "tencent+emdc",
+                    "quotes": "tencent qt.gtimg.cn（批量实时行情）",
+                    "industry": "emdc RPT_VALUEANALYSIS_DET（T-1 板块名，与 clist f100 一致）",
+                    "fundamentals": "pit fin_hist（RPT_LICO_FN_CPD + RPT_DMSK_FN_BALANCE）",
+                    "ipo_date": "emdc RPT_F10_ORG_BASICINFO（近 400 天新股）",
+                }
+        except Exception as e:
+            print(f"[pull] !! 拼装快照失败（{type(e).__name__}: {e}），回退东财 clist…",
+                  file=sys.stderr)
+    snap = _eastmoney_snapshot(cfg, retry_times=(1 if fast else None),
+                               retry_interval=(45 if fast else None))
+    return snap, "eastmoney", {"src": "eastmoney clist"}
+
+
+def _ret60_from_closes(closes: dict, n: int = 60) -> dict:
+    """K 线收盘序列 → 60 交易日涨跌幅%（拼装快照没有 clist f24，用 K 线补）。"""
+    out: dict = {}
+    for c, s in (closes or {}).items():
+        try:
+            v = pd.to_numeric(pd.Series(s), errors="coerce").dropna()
+            if len(v) > n:
+                out[str(c).zfill(6)] = float((v.iloc[-1] / v.iloc[-1 - n] - 1.0) * 100.0)
+        except Exception:
+            continue
+    return out
+
+
 def pull(cfg: Config | None = None, *, fast: bool = False,
          day: str | None = None) -> int:
     """东财拉取任务主入口。返回退出码：0=成功落库；2=拉取失败(分析侧将降级)。
@@ -110,23 +160,23 @@ def pull(cfg: Config | None = None, *, fast: bool = False,
     t0 = time.time()
     print(f"[pull] 东财拉取任务开始（{day}）…")
 
-    # 1) 东财快照（带 429/5xx 重试；fast 保险模式用收紧的快速参数）
+    # 1) 快照：主源 = 腾讯行情 + 东财 datacenter 拼装（0 次 push2）；失败回退东财 clist
+    source = "eastmoney_mix"
+    snap_info: dict = {}
     try:
-        snap = _eastmoney_snapshot(cfg,
-                                   retry_times=(1 if fast else None),
-                                   retry_interval=(45 if fast else None))
+        snap, source, snap_info = _snapshot_with_fallback(cfg, day, fast)
     except Push2RateLimitError as e:
         print(f"[pull] !! 东财限流（IP 级反爬），已立刻停手不再重试：{e} "
               f"今日数据仓库标记 failed，等外层冷却（5/30 分钟）后再试；"
               f"分析任务将降级新浪+baostock。", file=sys.stderr)
-        _mark_failed_unless_success(cfg, day)
+        _mark_failed_unless_success(cfg, day, source)
         return 2
     except Exception as e:
-        print(f"[pull] !! 东财快照 {cfg.pull_retry_times} 次重试后仍失败"
-              f"（{type(e).__name__}: {e}）。今日数据仓库标记 failed，"
-              f"分析任务将降级新浪+baostock。", file=sys.stderr)
-        _mark_failed_unless_success(cfg, day)
+        print(f"[pull] !! 快照失败（拼装源与东财 clist 均失败：{type(e).__name__}: {e}）。"
+              f"今日数据仓库标记 failed，等外层冷却（5/30 分钟）后再试。", file=sys.stderr)
+        _mark_failed_unless_success(cfg, day, source)
         return 2
+    print(f"[pull] 快照源：{source}（{snap_info.get('src', '')}）· {len(snap)} 只")
 
     # 2) 静态基本面库：东财通时全市场落盘慢变列（行业/ROE/毛利/净利/上市日）
     try:
@@ -140,7 +190,7 @@ def pull(cfg: Config | None = None, *, fast: bool = False,
     if prices.notna().sum() == 0:
         print(f"[pull] !! 快照 {len(snap)} 只实时价全空（现在可能在北京时间 10:00 开盘前或已休市）。"
               f"标记 failed，分析侧降级。", file=sys.stderr)
-        _mark_failed_unless_success(cfg, day)
+        _mark_failed_unless_success(cfg, day, source)
         return 2
 
     # 3.5) 数据质量日报（P3-11）：必须在 clean_universe **之前**跑原始快照——
@@ -162,21 +212,35 @@ def pull(cfg: Config | None = None, *, fast: bool = False,
     print(f"[pull] 清洗：{industry_stats(uni)}")
     if uni.empty:
         print("[pull] !! 清洗后 0 只，标记 failed（分析侧降级）。", file=sys.stderr)
-        _mark_failed_unless_success(cfg, day)
+        _mark_failed_unless_success(cfg, day, source)
         return 2
     beg = (asof - dt.timedelta(days=cfg.kline_lookback_days)).strftime("%Y%m%d")
     end = day
     # 一次抓 K 线同时拿收盘价(波动率/动量)与 20 日换手均值(流动性因子)——旧实现两次抓取
     # 让全市场请求数翻倍、两套 deadline 各自熔断，还会出现"波动率全覆盖但换手只一半"。
     kinfo: dict = {}
+    # 流通股本（估值表 FREE_SHARES_A，拼装源带；东财源也有 f21 但无股数字段）→ 新浪 K 线算换手用
+    shares_map: dict = {}
+    if "float_shares" in snap.columns:
+        fs = pd.to_numeric(snap["float_shares"], errors="coerce")
+        shares_map = {str(c).zfill(6): float(v) for c, v in zip(snap["code"], fs)
+                      if pd.notna(v) and float(v) > 0}
     stats = fetch_pool_kline_stats(uni["code"].astype(str).tolist(), beg, end,
                                    cfg.vol_concurrency, cfg.vol_kline_deadline,
                                    window=cfg.liquidity_window,
                                    call_deadline=getattr(cfg, "kline_call_deadline", 8.0),
                                    bs_budget=getattr(cfg, "kline_bs_budget", 300.0),
                                    use_fallback=getattr(cfg, "kline_fallback", True),
-                                   info=kinfo)
+                                   info=kinfo, shares=shares_map)
     closes = {c: v["close"] for c, v in stats.items()}
+    # ret_60：拼装快照没有 clist f24 → 用刚抓的 K 线收盘序列算 60 交易日涨跌幅补上
+    r60 = _ret60_from_closes(closes)
+    if r60:
+        codes6 = uni["code"].astype(str).str.zfill(6)
+        if "ret_60" in uni.columns:
+            uni["ret_60"] = pd.to_numeric(uni["ret_60"], errors="coerce").fillna(codes6.map(r60))
+        else:
+            uni["ret_60"] = codes6.map(r60)
     vol_map = {c: annualized_vol(s, cfg.vol_days, cfg.vol_annualize) for c, s in closes.items()}
     print(f"      波动率覆盖 {len(vol_map)}/{len(uni)} 只")
 
@@ -293,7 +357,8 @@ def pull(cfg: Config | None = None, *, fast: bool = False,
 
     # 9) 元信息
     meta = {
-        "source": "eastmoney",
+        "source": source,                     # eastmoney_mix=腾讯行情+datacenter 拼装 / eastmoney=clist
+        "snapshot_src": snap_info,
         "universe": industry_stats(uni, len(first_pass)),
         # 池子三层行数（P1-5）：报告头写"原始 → 清洗 → 可交易"，
         # 单看 industry_stats 的 3419 会让人以为被流动性过滤的 882 只还在池里。
@@ -327,7 +392,9 @@ def pull(cfg: Config | None = None, *, fast: bool = False,
     if kinfo:
         meta["kline"] = {"by_source": kinfo.get("by_source"),
                          "covered": kinfo.get("covered"), "total": kinfo.get("total"),
-                         "elapsed_s": kinfo.get("elapsed_s")}
+                         "elapsed_s": kinfo.get("elapsed_s"),
+                         "order": (os.environ.get("KLINE_SRC_ORDER")
+                                   or "tencent,sina,baostock,eastmoney")}
     # 影子权重诊断（P1-7）：低波正交后前 50 名会变多少人（只观察，不改生产权重）
     try:
         from .factors import shadow_block

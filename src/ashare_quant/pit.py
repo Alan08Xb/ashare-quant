@@ -39,10 +39,10 @@ FIN_FILE = "fin_hist.csv"
 
 CPD_COLS = ("SECURITY_CODE,REPORTDATE,NOTICE_DATE,WEIGHTAVG_ROE,YSTZ,SJLTZ,"
             "XSMLL,BPS,BASIC_EPS,PARENT_NETPROFIT,TOTAL_OPERATE_INCOME")
-BAL_COLS = "SECURITY_CODE,REPORT_DATE,NOTICE_DATE,DEBT_ASSET_RATIO"
+BAL_COLS = "SECURITY_CODE,REPORT_DATE,NOTICE_DATE,DEBT_ASSET_RATIO,TOTAL_ASSETS"
 
 FIN_COLS = ["roe", "np_yoy", "revenue_yoy", "debt", "gross_margin",
-            "net_profit", "revenue", "bps", "eps"]
+            "net_profit", "revenue", "bps", "eps", "total_assets"]
 
 
 def fin_path(cfg) -> str:
@@ -128,10 +128,14 @@ def _period_frame(period: str, deadline: float) -> pd.DataFrame:
             debt = _num(r.get("DEBT_ASSET_RATIO"))
             if pd.notna(debt):
                 recs[code]["debt"] = debt
+            ta = _num(r.get("TOTAL_ASSETS"))
+            if pd.notna(ta):
+                recs[code]["total_assets"] = ta
             if not recs[code].get("notice_date"):
                 recs[code]["notice_date"] = _d2s(r.get("NOTICE_DATE"))
     for v in recs.values():
         v.setdefault("debt", float("nan"))
+        v.setdefault("total_assets", float("nan"))
     return pd.DataFrame(list(recs.values()))
 
 

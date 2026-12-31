@@ -196,6 +196,20 @@ class Config:
         # 0.31s/只，全市场 2955 只约 930s。1200s 保证东财全挂日也能靠 baostock 补齐
         # （全挂日 pull 约 17~19 分钟，仍远低于旧实现 23~43 分钟）
         self.kline_bs_budget: float = _env("KLINE_BS_BUDGET", 1200.0)       # baostock 补 K 线预算(秒)
+        # ---- K 线源顺序（2026-12-28 起不再依赖 push2）----
+        # 默认 tencent,sina,baostock,eastmoney：腾讯 newfqkline（含换手/成交额，双域名 +
+        # 0.25s/发节流 + WAF 熔断）→ 新浪日 K（close+volume，换手用流通股本折算）→
+        # baostock（精确但串行/并发会被拒登）→ 东财 push2his（NAS 出口 IP 已被限流，末位）。
+        self.kline_src_order: str = _env("KLINE_SRC_ORDER", "tencent,sina,baostock,eastmoney")
+        # 腾讯 K 线最小请求间隔(秒)：0.25 ≈ 4 req/s（WAF 阈值未知，保守；实测 35 req/s
+        # 连发 ~60 发后被 501）；调大更安全，调小有被封 15 分钟的风险。
+        self.kline_tx_min_interval: float = _env("KLINE_TX_MIN_INTERVAL", 0.25)
+        self.kline_sina_min_interval: float = _env("KLINE_SINA_MIN_INTERVAL", 0.04)
+        # 腾讯 WAF 命中后该域名冷却秒数（双域名，冷却一个另一个还能用）
+        self.tencent_waf_cooldown: float = _env("TENCENT_WAF_COOLDOWN", 900.0)
+        # ---- 快照源（2026-12-28）：tencent=腾讯行情+datacenter 拼装（0 次 push2，默认）；
+        # eastmoney=旧 clist 路径（NAS 出口被 push2 限流时不可用，留作对比/回滚）----
+        self.snapshot_src: str = (os.environ.get("SNAPSHOT_SRC") or "tencent").strip().lower()
         # 缺 K 线（turnover20 为 NaN）的票不进打分池：旧行为是低波记 0 中性 + 硬约束豁免，
         # 等于 43% 的池子没做可交易性过滤。仅当整体覆盖 ≥ kline_required_min_cov 时启用，
         # 避免全源都挂的日子把池子清空（那种日子走 degraded）。

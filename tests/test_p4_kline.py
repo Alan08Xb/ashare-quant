@@ -75,66 +75,94 @@ def test_fetch_kline_passes_deadline_and_single_retry(monkeypatch):
     assert seen.get("alt_urls") == fetch.KLINE_MIRRORS
 
 
-def test_pool_chain_baostock_when_em_down(monkeypatch):
-    """东财整片挂（全抛异常）→ 跳过空转补抓，直接 baostock 补齐并记 by_source。"""
-    def dead(*a, **k):
-        raise ConnectionError("Remote end closed connection")
+def test_pool_chain_baostock_when_tencent_and_sina_down(monkeypatch):
+    """腾讯/新浪都拿不到 → 落到 baostock 补齐，by_source 记全 4 个源。
+
+    2026-12-28 起源序 tencent → sina → baostock → eastmoney（不再先打 push2）。
+    """
+    def blocked(*a, **k):
+        raise fetch.SourceBlockedError("腾讯 WAF 501")
 
     def fake_bs(code, beg, end, window=20):
         return {"close": pd.Series([10.0, 11.0], index=pd.bdate_range(end=_today_bj(), periods=2)),
                 "turnover20": 1.5, "amt20": 8e7}
 
-    monkeypatch.setattr(fetch, "fetch_kline", dead)
+    monkeypatch.setattr(fetch, "fetch_tencent_kline_stats", blocked)
+    monkeypatch.setattr(fetch, "fetch_sina_kline_stats", lambda *a, **k: None)
     monkeypatch.setattr(fetch, "fetch_bs_kline_stats", fake_bs)
-    monkeypatch.setattr(fetch, "fetch_tencent_kline", lambda *a, **k: pd.DataFrame())
     info: dict = {}
     out = fetch.fetch_pool_kline_stats(["600519", "000001"], "20260101", "20260201",
-                                       concurrency=2, deadline=0.2, bs_budget=5,
-                                       use_fallback=True, info=info)
+                                       concurrency=2, deadline=20, bs_budget=5,
+                                       use_fallback=True, info=info,
+                                       src_order="tencent,sina,baostock")
     assert set(out) == {"600519", "000001"}
-    assert info["by_source"] == {"eastmoney": 0, "baostock": 2, "tencent": 0}
+    assert info["by_source"] == {"tencent": 0, "sina": 0, "baostock": 2, "eastmoney": 0}
     assert info["covered"] == 2 and info["total"] == 2
 
 
-def test_pool_chain_tencent_close_only(monkeypatch):
-    """baostock 也拿不到时退腾讯：只有 close（波动率/动量可用），turnover20 仍缺。"""
-    monkeypatch.setattr(fetch, "fetch_kline", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("x")))
-    monkeypatch.setattr(fetch, "fetch_bs_kline_stats", lambda *a, **k: None)
+def test_pool_chain_tencent_primary_gives_turnover(monkeypatch):
+    """腾讯 newfqkline 是主源：一只就覆盖，且 turnover20 靠它拿到（不再只有 close）。"""
+    idx = pd.bdate_range(end=_today_bj(), periods=25)
 
-    def fake_tx(code, beg, end, timeout=8.0):
-        d = pd.bdate_range(end=_today_bj(), periods=12)
-        return pd.DataFrame({"date": d, "close": np.linspace(9, 10, 12)})
+    def fake_tx(code, beg, end, window=20):
+        return {"close": pd.Series(np.linspace(9, 10, 25), index=idx),
+                "turnover20": 2.2, "turnover5": 2.0, "amt20": 1.2e8}
 
-    monkeypatch.setattr(fetch, "fetch_tencent_kline", fake_tx)
+    monkeypatch.setattr(fetch, "fetch_tencent_kline_stats", fake_tx)
+    monkeypatch.setattr(fetch, "fetch_sina_kline_stats",
+                        lambda *a, **k: pytest.fail("主源成功不该再打新浪"))
     info: dict = {}
     out = fetch.fetch_pool_kline_stats(["600519"], "20260101", "20260201",
-                                       concurrency=1, deadline=0.2, bs_budget=0.1,
-                                       use_fallback=True, info=info)
-    assert "600519" in out
-    assert "close" in out["600519"]
-    assert "turnover20" not in out["600519"]      # 腾讯没有换手 → 下游 KLINE_REQUIRED 接管
-    assert info["by_source"]["tencent"] == 1
+                                       concurrency=1, deadline=20,
+                                       info=info, src_order="tencent,sina")
+    assert "600519" in out and out["600519"]["turnover20"] == pytest.approx(2.2)
+    assert info["by_source"]["tencent"] == 1 and info["by_source"]["sina"] == 0
+
+
+def test_pool_chain_sina_uses_float_shares(monkeypatch):
+    """腾讯挂了退新浪：shares（流通股本）透传给新浪源，换手靠它折算。"""
+    seen = {}
+
+    def fake_tx(*a, **k):
+        raise fetch.SourceBlockedError("WAF")
+
+    def fake_sina(code, beg, end, window=20, shares=None):
+        seen["shares"] = shares
+        idx = pd.bdate_range(end=_today_bj(), periods=25)
+        return {"close": pd.Series(np.linspace(9, 10, 25), index=idx),
+                "turnover20": 1.1, "amt20": 5e7}
+
+    monkeypatch.setattr(fetch, "fetch_tencent_kline_stats", fake_tx)
+    monkeypatch.setattr(fetch, "fetch_sina_kline_stats", fake_sina)
+    info: dict = {}
+    out = fetch.fetch_pool_kline_stats(["600519"], "20260101", "20260201",
+                                       concurrency=1, deadline=20, info=info,
+                                       shares={"600519": 1.2e9},
+                                       src_order="tencent,sina")
+    assert seen["shares"] == pytest.approx(1.2e9)
+    assert out["600519"]["turnover20"] == pytest.approx(1.1)
+    assert info["by_source"] == {"tencent": 0, "sina": 1, "baostock": 0, "eastmoney": 0}
 
 
 def test_pool_early_abort_on_total_block(monkeypatch):
-    """东财整片限封（每只 8s 才判死）：前 20 只全失败就退出主循环，不再把 2955 只白跑满 360s。"""
+    """东财整片限封（每只 8s 才判死）：连续失败就退出该源，不再把 60 只白跑满预算。"""
     calls = {"n": 0}
 
     def dead(code, *a, **k):
         calls["n"] += 1
         import time as _t
-        _t.sleep(0.03)          # 模拟真实失败耗时（8s 缩短版），否则线程池早把 60 只全跑完了
-        raise ConnectionError("Remote end closed connection")
+        _t.sleep(0.03)          # 模拟真实失败耗时（缩短版），否则线程池早把 60 只全跑完了
+        raise fetch.Push2RateLimitError("限流")
 
-    monkeypatch.setattr(fetch, "fetch_kline", dead)
+    monkeypatch.setattr(fetch, "fetch_eastmoney_kline_stats", dead)
     monkeypatch.setattr(fetch, "fetch_bs_kline_stats",
                         lambda *a, **k: {"close": pd.Series([1.0], index=[_today_bj()]),
                                          "turnover20": 1.0})
-    monkeypatch.setattr(fetch, "fetch_tencent_kline", lambda *a, **k: pd.DataFrame())
     codes = [f"{600000 + i:06d}" for i in range(60)]
     info: dict = {}
     out = fetch.fetch_pool_kline_stats(codes, "20260101", "20260201", concurrency=5,
-                                       deadline=60, bs_budget=10, info=info)
+                                       deadline=60, bs_budget=10, info=info,
+                                       src_order="eastmoney,baostock")
     assert calls["n"] < 50                      # 提前退出，没把 60 只全打一遍
     assert info["by_source"]["eastmoney"] == 0
     assert info["covered"] == 60                # baostock 把缺口补齐

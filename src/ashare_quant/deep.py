@@ -18,8 +18,8 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .fetch import (fetch_balance, fetch_income, fetch_kline, fetch_kline_close,
-                    fetch_main_finance, fetch_top_holders)
+from .fetch import (fetch_balance, fetch_income, fetch_kline, fetch_kline_auto,
+                    fetch_kline_close, fetch_main_finance, fetch_top_holders)
 
 
 # ---------------- 技术面 ----------------
@@ -689,8 +689,9 @@ def _deep_one(code: str, s, cfg: Config) -> dict | None:
     last_exc: Exception | None = None
     for attempt in range(cfg.deep_retry_per_stock + 1):
         try:
-            k = fetch_kline(code, (dt.date.today() - dt.timedelta(days=520)).strftime("%Y%m%d"),
-                            dt.date.today().strftime("%Y%m%d"))
+            # K 线：腾讯 newfqkline 优先（含换手/成交额），东财 push2his 兜底
+            k = fetch_kline_auto(code, (dt.date.today() - dt.timedelta(days=520)).strftime("%Y%m%d"),
+                                 dt.date.today().strftime("%Y%m%d"))
             tech = technical(k)
             chip = chip_distribution(k)
             # 结构形态买点（回踩年线 / 平台突破）

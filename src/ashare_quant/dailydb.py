@@ -64,6 +64,12 @@ def _parse_updated_at(m: dict) -> dt.datetime | None:
         return None
 
 
+def is_full_source(src) -> bool:
+    """当日快照是否「字段齐全」的非降级源：eastmoney（clist）/ eastmoney_mix（腾讯+datacenter 拼装）。"""
+    s = str(src or "")
+    return s == "eastmoney" or s.startswith("eastmoney_")
+
+
 def is_fresh(cfg, date: str, now_bj: dt.datetime | None = None) -> bool:
     """当日数据仓库是否新鲜可用（2026-12 收紧口径）：
 
@@ -76,7 +82,8 @@ def is_fresh(cfg, date: str, now_bj: dt.datetime | None = None) -> bool:
     """
     if not (m := load_manifest(cfg, date)):
         return False
-    if m.get("date") != date or m.get("status") != "success" or m.get("source") != "eastmoney":
+    if (m.get("date") != date or m.get("status") != "success"
+            or not is_full_source(m.get("source"))):
         return False
     t = _parse_updated_at(m)
     if t is None:
@@ -138,7 +145,8 @@ def save_day(cfg, date: str, *, snapshot: pd.DataFrame,
             quality_mod.save_day(cfg, date, quality)
         except Exception:
             pass
-    mark_status(cfg, date, "success", "eastmoney", meta, meta.get("universe", ""))
+    mark_status(cfg, date, "success", str((meta or {}).get("source") or "eastmoney"),
+                meta, (meta or {}).get("universe", ""))
 
 
 def prune_old(cfg, keep_date: str) -> None:

@@ -10,16 +10,19 @@ import pandas as pd
 
 from .config import Config
 from .deep import deep_check
-from .fetch import fetch_kline
+from .fetch import fetch_kline_auto
 
 
 def eastmoney_alive(cfg: Config) -> bool:
-    """探活东财：对一只股票拉 K 线，通即为恢复（成功秒级，失败 20s 超时）。"""
+    """探活行情源：对一只股票拉 K 线（腾讯优先 → 东财兜底），通即为可用。
+
+    2026-12-28 起深检 K 线走腾讯，所以「东财活着」不再是深检可用性的必要条件。
+    """
     import time
     try:
         end = dt.date.today()
         beg = end - dt.timedelta(days=40)
-        k = fetch_kline("600519", beg.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
+        k = fetch_kline_auto("600519", beg.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
         return not k.empty
     except Exception:
         return False
