@@ -1,18 +1,20 @@
 {
-  "day": "20261231",
-  "generated": "2026-12-31T11:03:03",
-  "verdict": "ok",
-  "warns": [],
+  "day": "20270101",
+  "generated": "2027-01-01T10:23:04",
+  "verdict": "warn",
+  "warns": [
+    "amount 中位数 78,925,000.000 vs 基线 40,549,976.500（+95%）：疑似单位/口径突变"
+  ],
   "metrics": {
-    "date": "20261231",
-    "rows": 5225,
+    "date": "20270101",
+    "rows": 5226,
     "price_missing": 0.0,
     "price_missing_n": 0,
     "stopped": 0.0013,
     "stopped_n": 7,
     "pe_le0": 0.2731,
     "pe_le0_n": 1427,
-    "pct_outlier": 0,
+    "pct_outlier": 2,
     "px_chk_fail": 0,
     "ind_n": 128,
     "miss": {
@@ -29,12 +31,12 @@
       "floatcap": 0.0
     },
     "med": {
-      "pe": 21.16,
-      "pb": 2.19,
+      "pe": 21.285,
+      "pb": 2.2,
       "roe": 3.12,
-      "mktcap": 5299000000.0,
-      "floatcap": 4536000000.0,
-      "amount": 33040000.0
+      "mktcap": 5317000000.0,
+      "floatcap": 4560000000.0,
+      "amount": 78925000.0
     }
   }
 }
